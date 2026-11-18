@@ -13,6 +13,7 @@ import {
 import { z } from "zod";
 import { extractSkeleton, extractSymbol } from "./core/astPruner.js";
 import { readMemory, upsertMemory } from "./core/memoryManager.js";
+import { validateShellCommand, validateTargetPath } from "./core/security.js";
 import { compressFile } from "./core/semanticCompressor.js";
 import { checkAndUpdateCache } from "./core/sessionCache.js";
 import {
@@ -35,38 +36,53 @@ const CONFIG_BASELINE_FILES = [
   "README.md",
 ] as const;
 
-const ProjectMemoryArgsSchema = z.object({
-  projectRoot: z.string().min(1, "projectRoot is required"),
-  action: z.enum(["read", "upsert"]),
-  stack: z.string().optional(),
-  keyFiles: z.record(z.string(), z.string()).optional(),
-  decision: z.string().optional(),
-});
+const nonEmptyString = (field: string) =>
+  z.string().trim().min(1, `${field} is required`);
 
-const ReadSkeletonArgsSchema = z.object({
-  filePath: z.string().min(1, "filePath is required"),
-  forceRefresh: z.boolean().optional(),
-});
+const ProjectMemoryArgsSchema = z
+  .object({
+    projectRoot: nonEmptyString("projectRoot"),
+    action: z.enum(["read", "upsert"]),
+    stack: z.string().optional(),
+    keyFiles: z.record(z.string(), z.string()).optional(),
+    decision: z.string().optional(),
+  })
+  .strict();
 
-const ReadSymbolArgsSchema = z.object({
-  filePath: z.string().min(1, "filePath is required"),
-  symbolName: z.string().min(1, "symbolName is required"),
-  forceRefresh: z.boolean().optional(),
-});
+const ReadSkeletonArgsSchema = z
+  .object({
+    filePath: nonEmptyString("filePath"),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict();
 
-const SmartExecArgsSchema = z.object({
-  command: z.string().min(1, "command is required"),
-  cwd: z.string().min(1, "cwd is required"),
-});
+const ReadSymbolArgsSchema = z
+  .object({
+    filePath: nonEmptyString("filePath"),
+    symbolName: nonEmptyString("symbolName"),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict();
 
-const CompressFileArgsSchema = z.object({
-  filePath: z.string().min(1, "filePath is required"),
-  queryFocus: z.string().optional(),
-});
+const SmartExecArgsSchema = z
+  .object({
+    command: nonEmptyString("command"),
+    cwd: nonEmptyString("cwd"),
+  })
+  .strict();
 
-const TokenReportArgsSchema = z.object({
-  projectRoot: z.string().optional(),
-});
+const CompressFileArgsSchema = z
+  .object({
+    filePath: nonEmptyString("filePath"),
+    queryFocus: z.string().optional(),
+  })
+  .strict();
+
+const TokenReportArgsSchema = z
+  .object({
+    projectRoot: z.string().optional(),
+  })
+  .strict();
 
 const TOOLS: Tool[] = [
   {
@@ -100,6 +116,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["projectRoot", "action"],
+      additionalProperties: false,
     },
   },
   {
@@ -119,6 +136,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["filePath"],
+      additionalProperties: false,
     },
   },
   {
@@ -142,6 +160,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["filePath", "symbolName"],
+      additionalProperties: false,
     },
   },
   {
@@ -161,6 +180,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["command", "cwd"],
+      additionalProperties: false,
     },
   },
   {
@@ -180,6 +200,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["filePath"],
+      additionalProperties: false,
     },
   },
   {
@@ -195,6 +216,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: [],
+      additionalProperties: false,
     },
   },
 ];
@@ -350,7 +372,10 @@ function handleCachedCodeRead(
   forceRefresh: boolean,
   extractor: (resolvedPath: string) => string,
 ): CallToolResult {
-  const resolvedPath = path.resolve(filePath);
+  const resolvedPath = validateTargetPath(filePath, {
+    kind: "file",
+    enforceCwdOnRelative: true,
+  });
   const rawContent = fs.readFileSync(resolvedPath, "utf8");
   const rawTokens = estimateTokens(rawContent);
   const extracted = extractor(resolvedPath);
@@ -388,7 +413,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
     switch (name) {
       case "diet_project_memory": {
         const args = ProjectMemoryArgsSchema.parse(safeArgs);
-        const resolvedRoot = path.resolve(args.projectRoot);
+        const resolvedRoot = validateTargetPath(args.projectRoot, {
+          kind: "dir",
+          allowMissingDir: true,
+          enforceCwdOnRelative: true,
+        });
         const baselineRaw = estimateRootScanTokens(resolvedRoot);
 
         if (args.action === "read") {
@@ -443,10 +472,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
 
       case "diet_smart_exec": {
         const args = SmartExecArgsSchema.parse(safeArgs);
-        const resolvedCwd = path.resolve(args.cwd);
-        if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
-          throw new Error(`Working directory does not exist: ${resolvedCwd}`);
-        }
+        const resolvedCwd = validateTargetPath(args.cwd, {
+          kind: "dir",
+          enforceCwdOnRelative: true,
+        });
+        validateShellCommand(args.command);
         const res = await smartExec(args.command, resolvedCwd);
         recordMetric(resolvedCwd, "diet_smart_exec", res.rawTokens, res.sentTokens, false);
         return textResult(res.output + formatFooter(res.rawTokens, res.sentTokens, false));
@@ -454,7 +484,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
 
       case "diet_compress_file": {
         const args = CompressFileArgsSchema.parse(safeArgs);
-        const resolvedPath = path.resolve(args.filePath);
+        const resolvedPath = validateTargetPath(args.filePath, {
+          kind: "file",
+          enforceCwdOnRelative: true,
+        });
         const rawContent = fs.readFileSync(resolvedPath, "utf8");
         const rawTokens = estimateTokens(rawContent);
         const compressed = await compressFile(resolvedPath, args.queryFocus);
@@ -466,7 +499,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
 
       case "diet_token_report": {
         const args = TokenReportArgsSchema.parse(safeArgs);
-        const resolvedRoot = args.projectRoot ? path.resolve(args.projectRoot) : undefined;
+        const resolvedRoot = args.projectRoot?.trim()
+          ? validateTargetPath(args.projectRoot, {
+              kind: "dir",
+              allowMissingDir: true,
+              enforceCwdOnRelative: true,
+            })
+          : undefined;
         return textResult(formatReportText(resolvedRoot));
       }
 

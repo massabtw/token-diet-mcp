@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { readMemory } from "./core/memoryManager.js";
+import { validateTargetPath } from "./core/security.js";
 import { clearCache } from "./core/sessionCache.js";
 import { getReport, type MetricBucket } from "./core/telemetry.js";
 import { generateAgentRules } from "./templates/agentRules.js";
@@ -141,11 +142,11 @@ function bucketToRow(name: string, bucket: MetricBucket): string[] {
 }
 
 function handleInit(targetDirArg?: string): void {
-  const targetDir = path.resolve(targetDirArg ?? process.cwd());
-
-  if (fs.existsSync(targetDir) && !fs.statSync(targetDir).isDirectory()) {
-    throw new Error(`Target path is not a directory: ${targetDir}`);
-  }
+  const targetDir = validateTargetPath(targetDirArg ?? process.cwd(), {
+    kind: "dir",
+    allowMissingDir: true,
+    enforceCwdOnRelative: false,
+  });
   fs.mkdirSync(targetDir, { recursive: true });
 
   const ruleTargets: Array<{ filename: string; target: "antigravity" | "cursor" | "claude" }> = [

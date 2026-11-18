@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { validateTargetPath } from "./security.js";
 
 type Language = "python" | "csharp" | "tsjs" | "brace";
 
@@ -250,14 +251,8 @@ function detectLanguage(filePath: string): { lang: Language; isJsx: boolean } {
 }
 
 function readNormalizedFile(filePath: string): { source: string; lines: string[] } {
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`File not found: ${filePath}`);
-  }
-  const stat = fs.statSync(filePath);
-  if (stat.isDirectory()) {
-    throw new Error(`Expected a file but found directory: ${filePath}`);
-  }
-  const raw = fs.readFileSync(filePath, "utf8");
+  const safePath = validateTargetPath(filePath, { kind: "file" });
+  const raw = fs.readFileSync(safePath, "utf8");
   const source = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   return { source, lines: source.split("\n") };
 }
@@ -840,12 +835,15 @@ function tokenizeBraceSource(source: string, lang: Language, isJsx: boolean): To
 
     // TS/JS regex literal
     if (lang === "tsjs" && ch === "/") {
+      const afterCloseParenOrBrace =
+        prevSig?.kind === "punct" && (prevSig.text === ")" || prevSig.text === "}");
       const canBeRegex =
         !prevSig ||
         prevSig.kind === "template_start" ||
         prevSig.kind === "jsx_expr_start" ||
         (prevSig.kind === "punct" && REGEX_PREV_PUNCT.has(prevSig.text)) ||
-        (prevSig.kind === "word" && REGEX_PREV_WORDS.has(prevSig.text));
+        (prevSig.kind === "word" && REGEX_PREV_WORDS.has(prevSig.text)) ||
+        afterCloseParenOrBrace;
 
       if (canBeRegex) {
         const savedPos = pos;
@@ -856,8 +854,11 @@ function tokenizeBraceSource(source: string, lang: Language, isJsx: boolean): To
         while (pos < source.length && source[pos] !== "\n") {
           const rch = source[pos];
           if (rch === "\\") {
-            pos += 2;
-            continue;
+            if (pos + 1 < source.length && source[pos + 1] !== "\n") {
+              pos += 2;
+              continue;
+            }
+            break;
           }
           if (rch === "[" && !inClass) {
             inClass = true;
@@ -878,6 +879,17 @@ function tokenizeBraceSource(source: string, lang: Language, isJsx: boolean): To
             break;
           }
           pos += 1;
+        }
+        if (closed && afterCloseParenOrBrace) {
+          // Disambiguate `(a + b) / c / 2` division from `if (cond) /regex/.test(s)`
+          let look = pos;
+          while (look < source.length && (source[look] === " " || source[look] === "\t")) {
+            look += 1;
+          }
+          const nextCh = source[look] ?? "";
+          if (/[A-Za-z0-9_$"'`([]/.test(nextCh)) {
+            closed = false;
+          }
         }
         if (closed) {
           pushToken("regex", source.slice(savedPos, pos), savedPos, pos, savedLine, line);
@@ -1219,6 +1231,23 @@ function getMethodNameBeforeParen(tokens: Token[], openParenIdx: number, startId
   return "anonymous";
 }
 
+function skipGenericAngleGroup(tokens: Token[], openAngleIdx: number, limitIdx: number): number {
+  let aDepth = 0;
+  for (let k = openAngleIdx; k <= limitIdx; k++) {
+    const t = tokens[k];
+    if (t.kind === "punct") {
+      if (t.text === "<") aDepth += 1;
+      else if (t.text === ">") {
+        aDepth -= 1;
+        if (aDepth === 0) {
+          return k;
+        }
+      }
+    }
+  }
+  return openAngleIdx;
+}
+
 function findRhsArrowOrFunction(
   tokens: Token[],
   eqIdx: number,
@@ -1231,7 +1260,18 @@ function findRhsArrowOrFunction(
 
   for (let k = eqIdx + 1; k <= stmtEndIdx; k++) {
     const tok = tokens[k];
+    const prev = tokens[k - 1];
     if (tok.kind === "punct") {
+      if (
+        tok.text === "<" &&
+        pDepth === 0 &&
+        bDepth === 0 &&
+        brDepth === 0 &&
+        (k === eqIdx + 1 || (prev?.kind === "word" && prev.text === "async"))
+      ) {
+        k = skipGenericAngleGroup(tokens, k, stmtEndIdx);
+        continue;
+      }
       if (tok.text === "(") pDepth += 1;
       else if (tok.text === ")" && pDepth > 0) pDepth -= 1;
       else if (tok.text === "[") bDepth += 1;
@@ -1335,7 +1375,7 @@ function parseBraceBlock(
   edits: SourceEdit[],
   collectOnlyNestedSymbols: boolean
 ): void {
-  const addLinePrefix = (lineNum: number, startLine: number, endLine: number): void => {
+  const addLinePrefix = (lineNum: number, startLine: number, endLine: number, declStartOff?: number): void => {
     if (collectOnlyNestedSymbols) {
       return;
     }
@@ -1344,9 +1384,11 @@ function parseBraceBlock(
     while (indentOff < source.length && (source[indentOff] === " " || source[indentOff] === "\t")) {
       indentOff += 1;
     }
+    const insertOff =
+      declStartOff !== undefined && declStartOff > indentOff ? declStartOff : indentOff;
     edits.push({
-      start: indentOff,
-      end: indentOff,
+      start: insertOff,
+      end: insertOff,
       replacement: `[L${startLine}-L${endLine}] `,
       isInsertion: true,
     });
@@ -1603,6 +1645,7 @@ function parseBraceBlock(
       let k = containerTokIdx + 1;
       let cpDepth = 0;
       let cbDepth = 0;
+      let caDepth = 0;
       let openBrace = -1;
       let semiIdx = -1;
       while (k < endIdx) {
@@ -1612,10 +1655,12 @@ function parseBraceBlock(
           else if (t.text === ")" && cpDepth > 0) cpDepth -= 1;
           else if (t.text === "[") cbDepth += 1;
           else if (t.text === "]" && cbDepth > 0) cbDepth -= 1;
-          else if (t.text === "{" && cpDepth === 0 && cbDepth === 0) {
+          else if (t.text === "<" && cpDepth === 0 && cbDepth === 0) caDepth += 1;
+          else if (t.text === ">" && cpDepth === 0 && cbDepth === 0 && caDepth > 0) caDepth -= 1;
+          else if (t.text === "{" && cpDepth === 0 && cbDepth === 0 && caDepth === 0) {
             openBrace = k;
             break;
-          } else if (t.text === ";" && cpDepth === 0 && cbDepth === 0) {
+          } else if (t.text === ";" && cpDepth === 0 && cbDepth === 0 && caDepth === 0) {
             semiIdx = k;
             break;
           }
@@ -1634,7 +1679,7 @@ function parseBraceBlock(
           hasBody: true,
           isNested: collectOnlyNestedSymbols,
         });
-        addLinePrefix(declStart.line, declStart.line, endLine);
+        addLinePrefix(declStart.line, declStart.line, endLine, declStart.start);
 
         if (kw !== "enum" && !(lang === "tsjs" && kw === "interface")) {
           parseBraceBlock(
@@ -1713,7 +1758,7 @@ function parseBraceBlock(
             hasBody: true,
             isNested: collectOnlyNestedSymbols,
           });
-          addLinePrefix(declStart.line, declStart.line, endLine);
+          addLinePrefix(declStart.line, declStart.line, endLine, declStart.start);
           addBodyCollapse(bodyOpen, bodyClose, "brace");
           parseBraceBlock(
             codeTokens,
@@ -1780,7 +1825,7 @@ function parseBraceBlock(
             isNested: collectOnlyNestedSymbols,
           });
         }
-        addLinePrefix(declStart.line, declStart.line, endLine);
+        addLinePrefix(declStart.line, declStart.line, endLine, declStart.start);
         addBodyCollapse(rhsBody.openIdx, rhsBody.closeIdx, rhsBody.kind);
         if (rhsBody.kind === "brace") {
           parseBraceBlock(
@@ -1833,7 +1878,7 @@ function parseBraceBlock(
           hasBody: true,
           isNested: collectOnlyNestedSymbols,
         });
-        addLinePrefix(declStart.line, declStart.line, endLine);
+        addLinePrefix(declStart.line, declStart.line, endLine, declStart.start);
         addBodyCollapse(bodyOpen, bodyClose, "brace");
         parseBraceBlock(
           codeTokens,
@@ -1885,7 +1930,7 @@ function parseBraceBlock(
           hasBody: true,
           isNested: false,
         });
-        addLinePrefix(declStart.line, declStart.line, endLine);
+        addLinePrefix(declStart.line, declStart.line, endLine, declStart.start);
         addBodyCollapse(rhsBody.openIdx, rhsBody.closeIdx, rhsBody.kind);
         i = stmtEnd + 1;
         handled = true;
@@ -2192,11 +2237,8 @@ function analyzePython(lines: string[]): { blocks: PyBlock[]; docstrings: PyDocs
     const line = lines[lineNum - 1];
     const trimmed = line.trim();
 
-    // Detect standalone multi-line docstring inside a body
-    if (
-      (trimmed.startsWith('"""') || trimmed.startsWith("'''")) &&
-      lineNum > 1
-    ) {
+    // Detect standalone multi-line docstring inside a body or module header
+    if (trimmed.startsWith('"""') || trimmed.startsWith("'''")) {
       const q = trimmed.slice(0, 3);
       const restFirst = trimmed.slice(3);
       const closesSameLine = restFirst.includes(q);
@@ -2414,14 +2456,23 @@ function parseFileSymbolsAndEdits(filePath: string): {
 
   if (lang === "python") {
     const { blocks } = analyzePython(lines);
-    const symbols: SymbolSpan[] = blocks.map((b) => ({
-      name: b.name,
-      kind: b.kind,
-      startLine: b.startLine,
-      endLine: b.endLine,
-      hasBody: true,
-      isNested: false,
-    }));
+    const symbols: SymbolSpan[] = blocks.map((b) => {
+      const nestedInsideDef = blocks.some(
+        (outer) =>
+          outer.kind === "def" &&
+          outer !== b &&
+          outer.startLine < b.startLine &&
+          b.endLine <= outer.endLine
+      );
+      return {
+        name: b.name,
+        kind: b.kind,
+        startLine: b.startLine,
+        endLine: b.endLine,
+        hasBody: true,
+        isNested: nestedInsideDef,
+      };
+    });
     const skeletonText = extractPythonSkeleton(lines);
     return { lang, source, lines, symbols, skeletonText };
   }

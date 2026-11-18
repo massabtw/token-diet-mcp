@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { atomicWriteFileSync } from "./fileStore.js";
+import { isFilesystemRoot, isSafePropertyKey } from "./security.js";
 
 export interface AgentMemory {
   stack: string;
@@ -243,11 +245,7 @@ function buildInitialMemory(projectRoot: string): AgentMemory {
 
 function writeMemory(projectRoot: string, memory: AgentMemory): void {
   const memoryPath = getMemoryPath(projectRoot);
-  const dir = path.dirname(memoryPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  fs.writeFileSync(memoryPath, JSON.stringify(memory, null, 2), "utf8");
+  atomicWriteFileSync(memoryPath, JSON.stringify(memory, null, 2));
 }
 
 /**
@@ -256,6 +254,9 @@ function writeMemory(projectRoot: string, memory: AgentMemory): void {
  */
 export function readMemory(projectRoot: string): AgentMemory {
   const normRoot = path.resolve(projectRoot || process.cwd());
+  if (isFilesystemRoot(normRoot)) {
+    throw new Error(`Refusing to read or initialize project memory at filesystem root: ${normRoot}`);
+  }
   const memoryPath = getMemoryPath(normRoot);
 
   if (fs.existsSync(memoryPath)) {
@@ -273,7 +274,7 @@ export function readMemory(projectRoot: string): AgentMemory {
           for (const [k, v] of Object.entries(
             obj.keyFiles as Record<string, unknown>,
           )) {
-            if (typeof v === "string") {
+            if (isSafePropertyKey(k) && typeof v === "string") {
               keyFiles[k] = v;
             }
           }
@@ -318,7 +319,7 @@ export function upsertMemory(
   const mergedKeyFiles: Record<string, string> = { ...current.keyFiles };
   if (data.keyFiles) {
     for (const [k, v] of Object.entries(data.keyFiles)) {
-      if (typeof v === "string") {
+      if (isSafePropertyKey(k) && typeof v === "string") {
         mergedKeyFiles[k] = v;
       }
     }

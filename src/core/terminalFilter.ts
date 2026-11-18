@@ -1,4 +1,5 @@
 import { exec } from "node:child_process";
+import { validateShellCommand } from "./security.js";
 
 export interface SmartExecResult {
   exitCode: number;
@@ -8,12 +9,32 @@ export interface SmartExecResult {
   sentTokens: number;
 }
 
-const ANSI_REGEX = /\x1B\[[0-9;]*[A-Za-z]/g;
+const OSC_REGEX = /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)/g;
+const DCS_PM_APC_REGEX = /\x1B[PX^_][^\x1B]*\x1B\\/g;
+const CSI_REGEX = /\x1B\[[0-?]*[ -/]*[@-~]/g;
+const ESC_TWO_BYTE_REGEX = /\x1B[@-Z\\-_]/g;
 const MAX_CRITICAL_LINES = 60;
 const MAX_STACK_LINES = 5;
 
-function stripAnsi(text: string): string {
-  return text.replace(ANSI_REGEX, "");
+function stripAnsiAndControl(text: string): string {
+  const stripped = text
+    .replace(OSC_REGEX, "")
+    .replace(DCS_PM_APC_REGEX, "")
+    .replace(CSI_REGEX, "")
+    .replace(ESC_TWO_BYTE_REGEX, "")
+    .replace(/\r\n/g, "\n");
+
+  // Simulate terminal carriage-return overwrite on lone \r progress bars/spinners
+  return stripped
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) {
+        return line;
+      }
+      const frames = line.split("\r").filter((f) => f.length > 0);
+      return frames.length > 0 ? frames[frames.length - 1] : "";
+    })
+    .join("\n");
 }
 
 function isStackTraceLine(line: string): boolean {
@@ -51,8 +72,8 @@ function isCriticalErrorLine(line: string): boolean {
   }
 
   if (
-    /error\s/i.test(line) ||
-    /Error:/.test(line) ||
+    /\berror(?::|\s)/i.test(line) ||
+    /[A-Za-z]*Error:/.test(line) ||
     /\bFAIL\b/.test(line) ||
     /\bFailed\b/i.test(line) ||
     /\b[A-Za-z0-9_]*Exception\b/.test(line) ||
@@ -72,7 +93,7 @@ function isCriticalErrorLine(line: string): boolean {
 function filterErrorOutput(rawOutput: string, exitCode: number): string {
   const header = `[FAILED - Exit ${exitCode}]`;
   const maxBodyLines = MAX_CRITICAL_LINES - 1;
-  const rawLines = stripAnsi(rawOutput).split(/\r?\n/);
+  const rawLines = stripAnsiAndControl(rawOutput).split("\n");
 
   const seen = new Set<string>();
   const kept: string[] = [];
@@ -133,6 +154,22 @@ function filterErrorOutput(rawOutput: string, exitCode: number): string {
 }
 
 export async function smartExec(command: string, cwd: string): Promise<SmartExecResult> {
+  try {
+    validateShellCommand(command);
+  } catch (validationErr) {
+    const message = validationErr instanceof Error ? validationErr.message : String(validationErr);
+    const rawTokens = Math.ceil(message.length / 4);
+    const output = `[FAILED - Exit 1]\n${message}`;
+    const sentTokens = Math.ceil(output.length / 4);
+    return {
+      exitCode: 1,
+      output,
+      rawOutput: message,
+      rawTokens,
+      sentTokens,
+    };
+  }
+
   return new Promise<SmartExecResult>((resolve) => {
     try {
       exec(

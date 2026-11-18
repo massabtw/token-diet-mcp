@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { atomicWriteFileSync, getTokenDietHome, withFileLockSync } from "./fileStore.js";
+import { isSafePropertyKey } from "./security.js";
 
 export interface MetricBucket {
   calls: number;
@@ -32,7 +33,7 @@ export interface TelemetryReport {
 }
 
 function getTelemetryPath(): string {
-  return path.join(os.homedir(), ".token-diet", "telemetry.json");
+  return path.join(getTokenDietHome(), "telemetry.json");
 }
 
 function createEmptyBucket(): MetricBucket {
@@ -94,7 +95,9 @@ function normalizeProjectTelemetry(raw: unknown): ProjectTelemetry {
       for (const [toolName, toolBucket] of Object.entries(
         rawTools as Record<string, unknown>,
       )) {
-        tools[toolName] = normalizeBucket(toolBucket);
+        if (isSafePropertyKey(toolName)) {
+          tools[toolName] = normalizeBucket(toolBucket);
+        }
       }
     }
   }
@@ -127,7 +130,9 @@ function loadTelemetry(): TelemetryData {
       for (const [projPath, projData] of Object.entries(
         obj.byProject as Record<string, unknown>,
       )) {
-        byProject[projPath] = normalizeProjectTelemetry(projData);
+        if (isSafePropertyKey(projPath)) {
+          byProject[projPath] = normalizeProjectTelemetry(projData);
+        }
       }
     }
 
@@ -140,7 +145,9 @@ function loadTelemetry(): TelemetryData {
       for (const [toolName, toolData] of Object.entries(
         obj.byTool as Record<string, unknown>,
       )) {
-        byTool[toolName] = normalizeBucket(toolData);
+        if (isSafePropertyKey(toolName)) {
+          byTool[toolName] = normalizeBucket(toolData);
+        }
       }
     }
 
@@ -163,12 +170,7 @@ function loadTelemetry(): TelemetryData {
 }
 
 function saveTelemetry(data: TelemetryData): void {
-  const telemetryPath = getTelemetryPath();
-  const dir = path.dirname(telemetryPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  fs.writeFileSync(telemetryPath, JSON.stringify(data, null, 2), "utf8");
+  atomicWriteFileSync(getTelemetryPath(), JSON.stringify(data, null, 2));
 }
 
 function addToBucket(
@@ -209,45 +211,65 @@ export function recordMetric(
   isCacheHit = false,
 ): TelemetryData {
   const normRoot = path.resolve(projectRoot || process.cwd());
+  const safeToolName = isSafePropertyKey(toolName) ? toolName : "unknown_tool";
   const safeRaw = safeNonNegNumber(rawTokens);
   const safeSent = safeNonNegNumber(sentTokens);
   const saved = Math.max(0, safeRaw - safeSent);
 
-  const data = loadTelemetry();
+  return withFileLockSync(getTelemetryPath(), () => {
+    const data = loadTelemetry();
 
-  data.totalCalls += 1;
-  data.rawTokens += safeRaw;
-  data.sentTokens += safeSent;
-  data.savedTokens += saved;
-  if (isCacheHit) {
-    data.cacheHits += 1;
-  }
-  data.updatedAt = new Date().toISOString();
+    data.totalCalls += 1;
+    data.rawTokens += safeRaw;
+    data.sentTokens += safeSent;
+    data.savedTokens += saved;
+    if (isCacheHit) {
+      data.cacheHits += 1;
+    }
+    data.updatedAt = new Date().toISOString();
 
-  if (!data.byTool[toolName]) {
-    data.byTool[toolName] = createEmptyBucket();
-  }
-  addToBucket(data.byTool[toolName], safeRaw, safeSent, saved, isCacheHit);
+    if (!Object.hasOwn(data.byTool, safeToolName)) {
+      Object.defineProperty(data.byTool, safeToolName, {
+        value: createEmptyBucket(),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    addToBucket(data.byTool[safeToolName], safeRaw, safeSent, saved, isCacheHit);
 
-  if (!data.byProject[normRoot]) {
-    data.byProject[normRoot] = createEmptyProjectTelemetry();
-  }
-  const projectEntry = data.byProject[normRoot];
-  addToBucket(projectEntry, safeRaw, safeSent, saved, isCacheHit);
+    if (isSafePropertyKey(normRoot)) {
+      if (!Object.hasOwn(data.byProject, normRoot)) {
+        Object.defineProperty(data.byProject, normRoot, {
+          value: createEmptyProjectTelemetry(),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      const projectEntry = data.byProject[normRoot];
+      addToBucket(projectEntry, safeRaw, safeSent, saved, isCacheHit);
 
-  if (!projectEntry.tools[toolName]) {
-    projectEntry.tools[toolName] = createEmptyBucket();
-  }
-  addToBucket(
-    projectEntry.tools[toolName],
-    safeRaw,
-    safeSent,
-    saved,
-    isCacheHit,
-  );
+      if (!Object.hasOwn(projectEntry.tools, safeToolName)) {
+        Object.defineProperty(projectEntry.tools, safeToolName, {
+          value: createEmptyBucket(),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      addToBucket(
+        projectEntry.tools[safeToolName],
+        safeRaw,
+        safeSent,
+        saved,
+        isCacheHit,
+      );
+    }
 
-  saveTelemetry(data);
-  return data;
+    saveTelemetry(data);
+    return data;
+  });
 }
 
 /**

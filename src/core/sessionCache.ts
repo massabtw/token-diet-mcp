@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { atomicWriteFileSync, getTokenDietHome, withFileLockSync } from "./fileStore.js";
 
 export interface CacheResult {
   isCacheHit: boolean;
@@ -26,9 +26,28 @@ interface DiffOp {
 }
 
 const MAX_LCS_CELLS = 250_000;
+const MAX_CACHE_ENTRIES = 500;
 
 function getCachePath(): string {
-  return path.join(os.homedir(), ".token-diet", "session-cache.json");
+  return path.join(getTokenDietHome(), "session-cache.json");
+}
+
+function buildCacheKey(filePath: string, symbolOrMode: string): string {
+  const resolved = path.resolve(filePath);
+  const normPath = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return `${normPath}::${symbolOrMode}`;
+}
+
+function pruneCacheStore(store: SessionCacheStore): void {
+  const entries = Object.entries(store);
+  if (entries.length <= MAX_CACHE_ENTRIES) {
+    return;
+  }
+  entries.sort((a, b) => a[1].updatedAt.localeCompare(b[1].updatedAt));
+  const toRemove = entries.length - MAX_CACHE_ENTRIES;
+  for (let i = 0; i < toRemove; i++) {
+    delete store[entries[i][0]];
+  }
 }
 
 function loadCache(): SessionCacheStore {
@@ -72,12 +91,8 @@ function loadCache(): SessionCacheStore {
 }
 
 function saveCache(store: SessionCacheStore): void {
-  const cachePath = getCachePath();
-  const dir = path.dirname(cachePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  fs.writeFileSync(cachePath, JSON.stringify(store, null, 2), "utf8");
+  pruneCacheStore(store);
+  atomicWriteFileSync(getCachePath(), JSON.stringify(store, null, 2));
 }
 
 function computeSha256(content: string): string {
@@ -262,23 +277,53 @@ export function checkAndUpdateCache(
   content: string,
   forceRefresh = false,
 ): CacheResult {
-  const store = loadCache();
-  const key = `${path.resolve(filePath)}::${symbolOrMode}`;
   const hash = computeSha256(content);
   const shortHash = hash.slice(0, 8);
-  const existing = store[key];
+  const key = buildCacheKey(filePath, symbolOrMode);
 
-  if (existing && forceRefresh !== true) {
-    if (existing.hash === hash) {
+  return withFileLockSync(getCachePath(), () => {
+    const store = loadCache();
+    const existing = Object.hasOwn(store, key) ? store[key] : undefined;
+
+    if (existing && forceRefresh !== true) {
+      if (existing.hash === hash) {
+        return {
+          isCacheHit: true,
+          isDiff: false,
+          hash,
+          output: `[CACHE HIT - UNCHANGED] Target '${filePath}' (${symbolOrMode}) has not changed since your last read in this session (Hash: ${shortHash}). Use the code already in your context window instead of re-reading.`,
+        };
+      }
+
+      const previousContent = existing.content;
+      store[key] = {
+        hash,
+        content,
+        updatedAt: new Date().toISOString(),
+      };
+      saveCache(store);
+
+      const diffText = computeCompactLineDiff(previousContent, content);
+      if (diffText !== null) {
+        const wrapped = `[UPDATED - COMPACT DIFF] Target '${filePath}' (${symbolOrMode}) changed (Hash: ${shortHash}):\n${diffText}`;
+        if (wrapped.length < content.length * 0.8 && wrapped.length < content.length - 20) {
+          return {
+            isCacheHit: false,
+            isDiff: true,
+            hash,
+            output: wrapped,
+          };
+        }
+      }
+
       return {
-        isCacheHit: true,
+        isCacheHit: false,
         isDiff: false,
         hash,
-        output: `[CACHE HIT - UNCHANGED] Target '${filePath}' (${symbolOrMode}) has not changed since your last read in this session (Hash: ${shortHash}). Use the code already in your context window instead of re-reading.`,
+        output: content,
       };
     }
 
-    const previousContent = existing.content;
     store[key] = {
       hash,
       content,
@@ -286,45 +331,20 @@ export function checkAndUpdateCache(
     };
     saveCache(store);
 
-    const diffText = computeCompactLineDiff(previousContent, content);
-    if (diffText !== null) {
-      const wrapped = `[UPDATED - COMPACT DIFF] Target '${filePath}' (${symbolOrMode}) changed (Hash: ${shortHash}):\n${diffText}`;
-      if (wrapped.length < content.length * 0.8 && wrapped.length < content.length - 20) {
-        return {
-          isCacheHit: false,
-          isDiff: true,
-          hash,
-          output: wrapped,
-        };
-      }
-    }
-
     return {
       isCacheHit: false,
       isDiff: false,
       hash,
       output: content,
     };
-  }
-
-  store[key] = {
-    hash,
-    content,
-    updatedAt: new Date().toISOString(),
-  };
-  saveCache(store);
-
-  return {
-    isCacheHit: false,
-    isDiff: false,
-    hash,
-    output: content,
-  };
+  });
 }
 
 /**
  * Clear the persisted session cache by resetting session-cache.json to {}.
  */
 export function clearCache(): void {
-  saveCache({});
+  withFileLockSync(getCachePath(), () => {
+    saveCache({});
+  });
 }

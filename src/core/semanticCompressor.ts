@@ -1,7 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { validateTargetPath } from "./security.js";
 
 const MAX_STRING_PREVIEW = 120;
+const MAX_JSON_OBJECT_KEYS = 60;
+const MAX_JSON_FOCUSED_ITEMS = 5;
+const MAX_UNIT_CHARS = 8000;
 const GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_MODEL = "llama-3.1-8b-instant";
 const MAX_GROQ_INPUT_CHARS = 32000;
@@ -56,17 +60,19 @@ interface GroqResponse {
 }
 
 function readTargetFile(filePath: string): string {
-  if (!fs.existsSync(filePath)) {
-    throw new Error(`File not found: ${filePath}`);
-  }
-  const stat = fs.statSync(filePath);
-  if (stat.isDirectory()) {
-    throw new Error(`Expected a file but found directory: ${filePath}`);
-  }
-  return fs.readFileSync(filePath, "utf8");
+  const safePath = validateTargetPath(filePath, { kind: "file" });
+  return fs.readFileSync(safePath, "utf8");
 }
 
-function compressJsonValue(value: unknown): unknown {
+function jsonValueMatchesTerms(value: unknown, terms: string[]): boolean {
+  if (terms.length === 0) {
+    return false;
+  }
+  const hay = JSON.stringify(value).toLowerCase();
+  return terms.some((term) => hay.includes(term));
+}
+
+function compressJsonValue(value: unknown, terms: string[] = []): unknown {
   if (value === null || typeof value === "boolean" || typeof value === "number") {
     return value;
   }
@@ -83,7 +89,18 @@ function compressJsonValue(value: unknown): unknown {
     if (value.length === 0) {
       return [];
     }
-    const first = compressJsonValue(value[0]);
+    if (terms.length > 0) {
+      const matched = value.filter((item) => jsonValueMatchesTerms(item, terms));
+      if (matched.length > 0) {
+        const sample = matched.slice(0, MAX_JSON_FOCUSED_ITEMS).map((item) => compressJsonValue(item, terms));
+        const remaining = value.length - sample.length;
+        if (remaining > 0) {
+          return [...sample, `... (${remaining} more items omitted)`];
+        }
+        return sample;
+      }
+    }
+    const first = compressJsonValue(value[0], terms);
     if (value.length === 1) {
       return [first];
     }
@@ -91,10 +108,22 @@ function compressJsonValue(value: unknown): unknown {
   }
 
   if (typeof value === "object") {
-    const record = value as Record<string, unknown>;
+    const entries = Object.entries(value as Record<string, unknown>);
+    const ordered =
+      terms.length > 0
+        ? [
+            ...entries.filter(([k, v]) => terms.some((t) => k.toLowerCase().includes(t)) || jsonValueMatchesTerms(v, terms)),
+            ...entries.filter(([k, v]) => !(terms.some((t) => k.toLowerCase().includes(t)) || jsonValueMatchesTerms(v, terms))),
+          ]
+        : entries;
+
+    const limited = ordered.slice(0, MAX_JSON_OBJECT_KEYS);
     const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(record)) {
-      out[key] = compressJsonValue(val);
+    for (const [key, val] of limited) {
+      out[key] = compressJsonValue(val, terms);
+    }
+    if (ordered.length > MAX_JSON_OBJECT_KEYS) {
+      out["..."] = `(${ordered.length - MAX_JSON_OBJECT_KEYS} more keys omitted)`;
     }
     return out;
   }
@@ -102,10 +131,11 @@ function compressJsonValue(value: unknown): unknown {
   return String(value);
 }
 
-function compressJsonLocally(raw: string): string | null {
+function compressJsonLocally(raw: string, queryFocus?: string): string | null {
   try {
     const parsed: unknown = JSON.parse(raw);
-    const compressed = compressJsonValue(parsed);
+    const terms = queryFocus?.trim() ? tokenizeQuery(queryFocus.trim()) : [];
+    const compressed = compressJsonValue(parsed, terms);
     return JSON.stringify(compressed, null, 2);
   } catch {
     return null;
@@ -304,6 +334,14 @@ function tokenizeQuery(queryFocus: string): string[] {
   return filtered.length > 0 ? Array.from(new Set(filtered)) : Array.from(new Set(rawTokens));
 }
 
+function boundUnitText(text: string): string {
+  if (text.length <= MAX_UNIT_CHARS) {
+    return text;
+  }
+  const omitted = text.length - MAX_UNIT_CHARS;
+  return `${text.slice(0, MAX_UNIT_CHARS)}... [${omitted} chars truncated]`;
+}
+
 function compressTextLocally(raw: string, queryFocus?: string): string {
   const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = normalized.split("\n");
@@ -317,14 +355,14 @@ function compressTextLocally(raw: string, queryFocus?: string): string {
 
     for (const unit of units) {
       if (unit.kind === "heading" || unit.kind === "create_table") {
-        keptParts.push(unit.text);
+        keptParts.push(boundUnitText(unit.text));
         continue;
       }
 
       const lower = unit.text.toLowerCase();
       const matches = terms.some((term) => lower.includes(term));
       if (matches) {
-        keptParts.push(unit.text);
+        keptParts.push(boundUnitText(unit.text));
         matchedNonStructural += 1;
       }
     }
@@ -350,7 +388,7 @@ function compressTextLocally(raw: string, queryFocus?: string): string {
   for (const unit of units) {
     const inFirstQuarter = unit.startLine < firstQuarterLineLimit;
     if (inFirstQuarter || unit.kind === "heading" || unit.kind === "create_table") {
-      keptParts.push(unit.text);
+      keptParts.push(boundUnitText(unit.text));
     } else {
       omittedLines += unit.endLine - unit.startLine + 1;
     }
@@ -438,7 +476,7 @@ export async function compressFile(filePath: string, queryFocus?: string): Promi
   }
 
   if (ext === ".json") {
-    const jsonResult = compressJsonLocally(raw);
+    const jsonResult = compressJsonLocally(raw, queryFocus);
     if (jsonResult !== null) {
       return jsonResult;
     }
