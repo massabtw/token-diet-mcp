@@ -5,9 +5,14 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { readMemory } from "./core/memoryManager.js";
+import { resolveProjectRoot } from "./core/projectRoot.js";
 import { validateTargetPath } from "./core/security.js";
 import { clearCache } from "./core/sessionCache.js";
-import { getReport, type MetricBucket } from "./core/telemetry.js";
+import {
+  calculateSavingsPercent,
+  getReport,
+  type MetricBucket,
+} from "./core/telemetry.js";
 import { generateAgentRules } from "./templates/agentRules.js";
 
 interface McpServerEntry {
@@ -88,12 +93,8 @@ function formatNum(value: number): string {
   return value.toLocaleString("en-US");
 }
 
-function formatPct(saved: number, raw: number): string {
-  if (raw <= 0) {
-    return "0.0%";
-  }
-  const pct = Math.min(100, Math.max(0, Math.round((saved / raw) * 1000) / 10));
-  return `${pct.toFixed(1)}%`;
+function formatPct(raw: number, sent: number): string {
+  return `${calculateSavingsPercent(raw, sent).toFixed(1)}%`;
 }
 
 function truncateLeft(text: string, maxLen: number): string {
@@ -130,14 +131,15 @@ function renderTable(headers: string[], rows: string[][], rightAlignCols: Set<nu
 }
 
 function bucketToRow(name: string, bucket: MetricBucket): string[] {
+  const saved = bucket.rawTokens - bucket.sentTokens;
   return [
     name,
     formatNum(bucket.calls),
     formatNum(bucket.cacheHits),
     formatNum(bucket.rawTokens),
     formatNum(bucket.sentTokens),
-    formatNum(bucket.savedTokens),
-    formatPct(bucket.savedTokens, bucket.rawTokens),
+    formatNum(saved),
+    formatPct(bucket.rawTokens, bucket.sentTokens),
   ];
 }
 
@@ -177,7 +179,7 @@ function handleInit(targetDirArg?: string): void {
 }
 
 function handleStats(targetDirArg?: string): void {
-  const resolvedTarget = targetDirArg ? path.resolve(targetDirArg) : undefined;
+  const resolvedTarget = targetDirArg ? resolveProjectRoot(targetDirArg) : undefined;
   const report = getReport(resolvedTarget);
 
   const scopeLabel = resolvedTarget
@@ -192,7 +194,7 @@ function handleStats(targetDirArg?: string): void {
         cacheHits: report.project.cacheHits,
         rawTokens: report.project.rawTokens,
         sentTokens: report.project.sentTokens,
-        savedTokens: report.project.savedTokens,
+        savedTokens: report.project.rawTokens - report.project.sentTokens,
         savedPct: `${report.savedPercent.toFixed(1)}%`,
       }
     : resolvedTarget
@@ -209,7 +211,7 @@ function handleStats(targetDirArg?: string): void {
           cacheHits: report.global.cacheHits,
           rawTokens: report.global.rawTokens,
           sentTokens: report.global.sentTokens,
-          savedTokens: report.global.savedTokens,
+          savedTokens: report.global.rawTokens - report.global.sentTokens,
           savedPct: `${report.savedPercent.toFixed(1)}%`,
         };
 
@@ -228,8 +230,9 @@ function handleStats(targetDirArg?: string): void {
   console.log("============================================================");
 
   if (resolvedTarget) {
+    const globalSaved = report.global.rawTokens - report.global.sentTokens;
     console.log(
-      `Global Totals           : calls=${formatNum(report.global.totalCalls)} | saved=${formatNum(report.global.savedTokens)} (${formatPct(report.global.savedTokens, report.global.rawTokens)})`,
+      `Global Totals           : calls=${formatNum(report.global.totalCalls)} | saved=${formatNum(globalSaved)} (${formatPct(report.global.rawTokens, report.global.sentTokens)})`,
     );
   }
 

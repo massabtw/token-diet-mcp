@@ -1,7 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFileSync, getTokenDietHome, withFileLockSync } from "./fileStore.js";
+import { normalizeProjectPath, resolveProjectRoot } from "./projectRoot.js";
 import { isSafePropertyKey } from "./security.js";
+
+export { normalizeProjectPath, resolveProjectRoot };
 
 export interface MetricBucket {
   calls: number;
@@ -72,18 +75,61 @@ function safeNonNegNumber(value: unknown): number {
     : 0;
 }
 
+/**
+ * Calculate savings percentage from raw and sent token totals (1 decimal place).
+ * Can be negative when sentTokens exceeds rawTokens.
+ */
+export function calculateSavingsPercent(rawTokens: number, sentTokens: number): number {
+  const safeRaw = safeNonNegNumber(rawTokens);
+  const safeSent = safeNonNegNumber(sentTokens);
+  if (safeRaw <= 0) {
+    return 0;
+  }
+  const saved = safeRaw - safeSent;
+  const pct = Math.round((saved / safeRaw) * 1000) / 10;
+  return Object.is(pct, -0) ? 0 : pct;
+}
+
 function normalizeBucket(raw: unknown): MetricBucket {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return createEmptyBucket();
   }
   const obj = raw as Record<string, unknown>;
+  const rawTokens = safeNonNegNumber(obj.rawTokens);
+  const sentTokens = safeNonNegNumber(obj.sentTokens);
   return {
     calls: safeNonNegNumber(obj.calls),
-    rawTokens: safeNonNegNumber(obj.rawTokens),
-    sentTokens: safeNonNegNumber(obj.sentTokens),
-    savedTokens: safeNonNegNumber(obj.savedTokens),
+    rawTokens,
+    sentTokens,
+    savedTokens: rawTokens - sentTokens,
     cacheHits: safeNonNegNumber(obj.cacheHits),
   };
+}
+
+function mergeBucket(target: MetricBucket, source: MetricBucket): void {
+  target.calls += source.calls;
+  target.rawTokens += source.rawTokens;
+  target.sentTokens += source.sentTokens;
+  target.savedTokens = target.rawTokens - target.sentTokens;
+  target.cacheHits += source.cacheHits;
+}
+
+function mergeProjectTelemetry(target: ProjectTelemetry, source: ProjectTelemetry): void {
+  mergeBucket(target, source);
+  for (const [toolName, toolBucket] of Object.entries(source.tools)) {
+    if (!isSafePropertyKey(toolName)) {
+      continue;
+    }
+    if (!Object.hasOwn(target.tools, toolName)) {
+      Object.defineProperty(target.tools, toolName, {
+        value: createEmptyBucket(),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    mergeBucket(target.tools[toolName], toolBucket);
+  }
 }
 
 function normalizeProjectTelemetry(raw: unknown): ProjectTelemetry {
@@ -130,8 +176,23 @@ function loadTelemetry(): TelemetryData {
       for (const [projPath, projData] of Object.entries(
         obj.byProject as Record<string, unknown>,
       )) {
-        if (isSafePropertyKey(projPath)) {
-          byProject[projPath] = normalizeProjectTelemetry(projData);
+        if (!isSafePropertyKey(projPath)) {
+          continue;
+        }
+        const resolvedRoot = resolveProjectRoot(projPath);
+        if (!isSafePropertyKey(resolvedRoot)) {
+          continue;
+        }
+        const normalizedProj = normalizeProjectTelemetry(projData);
+        if (!Object.hasOwn(byProject, resolvedRoot)) {
+          Object.defineProperty(byProject, resolvedRoot, {
+            value: normalizedProj,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          mergeProjectTelemetry(byProject[resolvedRoot], normalizedProj);
         }
       }
     }
@@ -151,11 +212,14 @@ function loadTelemetry(): TelemetryData {
       }
     }
 
+    const rawTokens = safeNonNegNumber(obj.rawTokens);
+    const sentTokens = safeNonNegNumber(obj.sentTokens);
+
     return {
       totalCalls: safeNonNegNumber(obj.totalCalls),
-      rawTokens: safeNonNegNumber(obj.rawTokens),
-      sentTokens: safeNonNegNumber(obj.sentTokens),
-      savedTokens: safeNonNegNumber(obj.savedTokens),
+      rawTokens,
+      sentTokens,
+      savedTokens: rawTokens - sentTokens,
       cacheHits: safeNonNegNumber(obj.cacheHits),
       byProject,
       byTool,
@@ -177,13 +241,12 @@ function addToBucket(
   bucket: MetricBucket,
   rawTokens: number,
   sentTokens: number,
-  savedTokens: number,
   isCacheHit: boolean,
 ): void {
   bucket.calls += 1;
   bucket.rawTokens += rawTokens;
   bucket.sentTokens += sentTokens;
-  bucket.savedTokens += savedTokens;
+  bucket.savedTokens = bucket.rawTokens - bucket.sentTokens;
   if (isCacheHit) {
     bucket.cacheHits += 1;
   }
@@ -210,11 +273,10 @@ export function recordMetric(
   sentTokens: number,
   isCacheHit = false,
 ): TelemetryData {
-  const normRoot = path.resolve(projectRoot || process.cwd());
+  const normRoot = resolveProjectRoot(projectRoot || process.cwd());
   const safeToolName = isSafePropertyKey(toolName) ? toolName : "unknown_tool";
   const safeRaw = safeNonNegNumber(rawTokens);
   const safeSent = safeNonNegNumber(sentTokens);
-  const saved = Math.max(0, safeRaw - safeSent);
 
   return withFileLockSync(getTelemetryPath(), () => {
     const data = loadTelemetry();
@@ -222,7 +284,7 @@ export function recordMetric(
     data.totalCalls += 1;
     data.rawTokens += safeRaw;
     data.sentTokens += safeSent;
-    data.savedTokens += saved;
+    data.savedTokens = data.rawTokens - data.sentTokens;
     if (isCacheHit) {
       data.cacheHits += 1;
     }
@@ -236,7 +298,7 @@ export function recordMetric(
         configurable: true,
       });
     }
-    addToBucket(data.byTool[safeToolName], safeRaw, safeSent, saved, isCacheHit);
+    addToBucket(data.byTool[safeToolName], safeRaw, safeSent, isCacheHit);
 
     if (isSafePropertyKey(normRoot)) {
       if (!Object.hasOwn(data.byProject, normRoot)) {
@@ -248,7 +310,7 @@ export function recordMetric(
         });
       }
       const projectEntry = data.byProject[normRoot];
-      addToBucket(projectEntry, safeRaw, safeSent, saved, isCacheHit);
+      addToBucket(projectEntry, safeRaw, safeSent, isCacheHit);
 
       if (!Object.hasOwn(projectEntry.tools, safeToolName)) {
         Object.defineProperty(projectEntry.tools, safeToolName, {
@@ -262,7 +324,6 @@ export function recordMetric(
         projectEntry.tools[safeToolName],
         safeRaw,
         safeSent,
-        saved,
         isCacheHit,
       );
     }
@@ -273,7 +334,7 @@ export function recordMetric(
 }
 
 /**
- * Return global telemetry, optional project-scoped telemetry, and saved percentage (0..100, 1 decimal).
+ * Return global telemetry, optional project-scoped telemetry, and saved percentage (1 decimal).
  */
 export function getReport(projectRoot?: string): TelemetryReport {
   const global = loadTelemetry();
@@ -282,11 +343,11 @@ export function getReport(projectRoot?: string): TelemetryReport {
   let matchedProject: ProjectTelemetry | undefined;
 
   if (projectRoot && projectRoot.trim().length > 0) {
-    const normRoot = path.resolve(projectRoot);
-    if (global.byProject[normRoot]) {
+    const normRoot = resolveProjectRoot(projectRoot);
+    if (Object.hasOwn(global.byProject, normRoot)) {
       matchedKey = normRoot;
       matchedProject = global.byProject[normRoot];
-    } else if (process.platform === "win32") {
+    } else {
       const lower = normRoot.toLowerCase();
       const found = Object.entries(global.byProject).find(
         ([k]) => k.toLowerCase() === lower,
@@ -299,13 +360,10 @@ export function getReport(projectRoot?: string): TelemetryReport {
   }
 
   const targetRaw = matchedProject ? matchedProject.rawTokens : global.rawTokens;
-  const targetSaved = matchedProject
-    ? matchedProject.savedTokens
-    : global.savedTokens;
-
-  const rawPercent =
-    targetRaw > 0 ? Math.round((targetSaved / targetRaw) * 1000) / 10 : 0;
-  const savedPercent = Math.min(100, Math.max(0, rawPercent));
+  const targetSent = matchedProject
+    ? matchedProject.sentTokens
+    : global.sentTokens;
+  const savedPercent = calculateSavingsPercent(targetRaw, targetSent);
 
   if (matchedProject && matchedKey) {
     return {
@@ -335,7 +393,7 @@ export function formatFooter(
   void isCacheHit;
   const safeRaw = safeNonNegNumber(rawTokens);
   const safeSent = safeNonNegNumber(sentTokens);
-  const saved = Math.max(0, safeRaw - safeSent);
-  const pct = safeRaw > 0 ? Math.round((saved / safeRaw) * 100) : 0;
-  return `\n---\n[TokenDiet] Raw: ${safeRaw} tokens -> Sent: ${safeSent} tokens | Saved: ${saved} tokens (${pct}%)`;
+  const saved = safeRaw - safeSent;
+  const pct = calculateSavingsPercent(safeRaw, safeSent);
+  return `\n---\n[TokenDiet] Raw: ${safeRaw} tokens -> Sent: ${safeSent} tokens | Saved: ${saved} tokens (${pct.toFixed(1)}%)`;
 }

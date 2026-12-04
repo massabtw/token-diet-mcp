@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFileSync, getTokenDietHome, withFileLockSync } from "./fileStore.js";
+import { normalizeProjectPath } from "./projectRoot.js";
 
 export interface CacheResult {
   isCacheHit: boolean;
@@ -10,10 +11,19 @@ export interface CacheResult {
   output: string;
 }
 
+export interface FileCacheMetadata {
+  fileMtimeMs: number;
+  fileSize: number;
+  rawHash: string;
+}
+
 interface CacheEntry {
   hash: string;
   content: string;
   updatedAt: string;
+  fileMtimeMs?: number;
+  fileSize?: number;
+  rawHash?: string;
 }
 
 type SessionCacheStore = Record<string, CacheEntry>;
@@ -33,8 +43,8 @@ function getCachePath(): string {
 }
 
 function buildCacheKey(filePath: string, symbolOrMode: string): string {
-  const resolved = path.resolve(filePath);
-  const normPath = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const normalized = normalizeProjectPath(filePath);
+  const normPath = process.platform === "win32" ? normalized.toLowerCase() : normalized;
   return `${normPath}::${symbolOrMode}`;
 }
 
@@ -73,7 +83,7 @@ function loadCache(): SessionCacheStore {
           typeof entry.hash === "string" &&
           typeof entry.content === "string"
         ) {
-          store[key] = {
+          const parsedEntry: CacheEntry = {
             hash: entry.hash,
             content: entry.content,
             updatedAt:
@@ -81,6 +91,16 @@ function loadCache(): SessionCacheStore {
                 ? entry.updatedAt
                 : new Date().toISOString(),
           };
+          if (typeof entry.fileMtimeMs === "number" && Number.isFinite(entry.fileMtimeMs)) {
+            parsedEntry.fileMtimeMs = entry.fileMtimeMs;
+          }
+          if (typeof entry.fileSize === "number" && Number.isFinite(entry.fileSize)) {
+            parsedEntry.fileSize = entry.fileSize;
+          }
+          if (typeof entry.rawHash === "string" && entry.rawHash.length > 0) {
+            parsedEntry.rawHash = entry.rawHash;
+          }
+          store[key] = parsedEntry;
         }
       }
     }
@@ -97,6 +117,22 @@ function saveCache(store: SessionCacheStore): void {
 
 function computeSha256(content: string): string {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+/**
+ * Compute SHA-256 hash for file or extracted content.
+ */
+export function computeContentHash(content: string): string {
+  return computeSha256(content);
+}
+
+function buildCacheHitMessage(
+  filePath: string,
+  symbolOrMode: string,
+  hash: string,
+): string {
+  const shortHash = hash.slice(0, 8);
+  return `[CACHE HIT - UNCHANGED] Target '${filePath}' (${symbolOrMode}) has not changed since your last read in this session (Hash: ${shortHash}). Use the code already in your context window instead of re-reading.`;
 }
 
 /**
@@ -268,6 +304,54 @@ function computeCompactLineDiff(
 }
 
 /**
+ * Fast-path disk cache lookup indexed by normalized filePath + symbol/mode and verified
+ * against persisted raw file hash and mtime/size metadata.
+ */
+export function lookupFileCache(
+  filePath: string,
+  symbolOrMode: string,
+  fileMeta: FileCacheMetadata,
+  forceRefresh = false,
+): CacheResult | null {
+  if (forceRefresh) {
+    return null;
+  }
+
+  const key = buildCacheKey(filePath, symbolOrMode);
+  return withFileLockSync(getCachePath(), () => {
+    const store = loadCache();
+    const existing = Object.hasOwn(store, key) ? store[key] : undefined;
+    if (!existing) {
+      return null;
+    }
+
+    if (existing.rawHash !== undefined && existing.rawHash === fileMeta.rawHash) {
+      if (
+        existing.fileMtimeMs !== fileMeta.fileMtimeMs ||
+        existing.fileSize !== fileMeta.fileSize
+      ) {
+        store[key] = {
+          ...existing,
+          fileMtimeMs: fileMeta.fileMtimeMs,
+          fileSize: fileMeta.fileSize,
+          updatedAt: new Date().toISOString(),
+        };
+        saveCache(store);
+      }
+
+      return {
+        isCacheHit: true,
+        isDiff: false,
+        hash: existing.hash,
+        output: buildCacheHitMessage(filePath, symbolOrMode, existing.hash),
+      };
+    }
+
+    return null;
+  });
+}
+
+/**
  * Check session cache for a file+symbol/mode target, returning a cache-hit notice if unchanged,
  * a compact diff if significantly smaller than full content on modification, or full content otherwise.
  */
@@ -276,6 +360,7 @@ export function checkAndUpdateCache(
   symbolOrMode: string,
   content: string,
   forceRefresh = false,
+  fileMeta?: FileCacheMetadata,
 ): CacheResult {
   const hash = computeSha256(content);
   const shortHash = hash.slice(0, 8);
@@ -287,11 +372,27 @@ export function checkAndUpdateCache(
 
     if (existing && forceRefresh !== true) {
       if (existing.hash === hash) {
+        if (
+          fileMeta &&
+          (existing.fileMtimeMs !== fileMeta.fileMtimeMs ||
+            existing.fileSize !== fileMeta.fileSize ||
+            existing.rawHash !== fileMeta.rawHash)
+        ) {
+          store[key] = {
+            ...existing,
+            fileMtimeMs: fileMeta.fileMtimeMs,
+            fileSize: fileMeta.fileSize,
+            rawHash: fileMeta.rawHash,
+            updatedAt: new Date().toISOString(),
+          };
+          saveCache(store);
+        }
+
         return {
           isCacheHit: true,
           isDiff: false,
           hash,
-          output: `[CACHE HIT - UNCHANGED] Target '${filePath}' (${symbolOrMode}) has not changed since your last read in this session (Hash: ${shortHash}). Use the code already in your context window instead of re-reading.`,
+          output: buildCacheHitMessage(filePath, symbolOrMode, hash),
         };
       }
 
@@ -300,6 +401,13 @@ export function checkAndUpdateCache(
         hash,
         content,
         updatedAt: new Date().toISOString(),
+        ...(fileMeta
+          ? {
+              fileMtimeMs: fileMeta.fileMtimeMs,
+              fileSize: fileMeta.fileSize,
+              rawHash: fileMeta.rawHash,
+            }
+          : {}),
       };
       saveCache(store);
 
@@ -328,6 +436,13 @@ export function checkAndUpdateCache(
       hash,
       content,
       updatedAt: new Date().toISOString(),
+      ...(fileMeta
+        ? {
+            fileMtimeMs: fileMeta.fileMtimeMs,
+            fileSize: fileMeta.fileSize,
+            rawHash: fileMeta.rawHash,
+          }
+        : {}),
     };
     saveCache(store);
 

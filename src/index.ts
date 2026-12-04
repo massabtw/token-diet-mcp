@@ -13,10 +13,11 @@ import {
 import { z } from "zod";
 import { extractSkeleton, extractSymbol } from "./core/astPruner.js";
 import { readMemory, upsertMemory } from "./core/memoryManager.js";
+import { resolveProjectRoot } from "./core/projectRoot.js";
+import { compressFileWithDiet, readCodeWithDiet } from "./core/readPipeline.js";
 import { validateShellCommand, validateTargetPath } from "./core/security.js";
-import { compressFile } from "./core/semanticCompressor.js";
-import { checkAndUpdateCache } from "./core/sessionCache.js";
 import {
+  calculateSavingsPercent,
   estimateTokens,
   formatFooter,
   getReport,
@@ -25,7 +26,6 @@ import {
 } from "./core/telemetry.js";
 import { smartExec } from "./core/terminalFilter.js";
 
-const ROOT_MARKERS = [".agent-memory.json", ".git", "package.json"] as const;
 const CONFIG_BASELINE_FILES = [
   "package.json",
   "tsconfig.json",
@@ -221,27 +221,6 @@ const TOOLS: Tool[] = [
   },
 ];
 
-function resolveProjectRoot(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  const startDir = path.dirname(resolved);
-  let current = startDir;
-
-  while (true) {
-    for (const marker of ROOT_MARKERS) {
-      if (fs.existsSync(path.join(current, marker))) {
-        return current;
-      }
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      break;
-    }
-    current = parent;
-  }
-
-  return startDir;
-}
-
 function estimateRootScanTokens(projectRoot: string): number {
   let totalTokens = 0;
 
@@ -288,19 +267,18 @@ function textResult(text: string, isError = false): CallToolResult {
 }
 
 function formatBucketLine(name: string, bucket: MetricBucket): string {
-  const pct =
-    bucket.rawTokens > 0
-      ? Math.round((bucket.savedTokens / bucket.rawTokens) * 1000) / 10
-      : 0;
-  return `- ${name}: calls=${bucket.calls}, cacheHits=${bucket.cacheHits}, raw=${bucket.rawTokens}, sent=${bucket.sentTokens}, saved=${bucket.savedTokens} (${pct}%)`;
+  const saved = bucket.rawTokens - bucket.sentTokens;
+  const pct = calculateSavingsPercent(bucket.rawTokens, bucket.sentTokens).toFixed(1);
+  return `- ${name}: calls=${bucket.calls}, cacheHits=${bucket.cacheHits}, raw=${bucket.rawTokens}, sent=${bucket.sentTokens}, saved=${saved} (${pct}%)`;
 }
 
 function formatReportText(projectRoot?: string): string {
   const report = getReport(projectRoot);
-  const globalPct =
-    report.global.rawTokens > 0
-      ? Math.round((report.global.savedTokens / report.global.rawTokens) * 1000) / 10
-      : 0;
+  const globalSaved = report.global.rawTokens - report.global.sentTokens;
+  const globalPct = calculateSavingsPercent(
+    report.global.rawTokens,
+    report.global.sentTokens,
+  ).toFixed(1);
 
   const lines: string[] = [
     "=== Token Diet Telemetry Report ===",
@@ -311,19 +289,20 @@ function formatReportText(projectRoot?: string): string {
     `- Cache Hits: ${report.global.cacheHits}`,
     `- Original Raw Tokens: ${report.global.rawTokens}`,
     `- Tokens Sent to Model: ${report.global.sentTokens}`,
-    `- Total Saved Tokens: ${report.global.savedTokens}`,
+    `- Total Saved Tokens: ${globalSaved}`,
     `- Overall Savings: ${globalPct}%`,
   ];
 
   if (projectRoot) {
     lines.push("");
     if (report.project) {
+      const projectSaved = report.project.rawTokens - report.project.sentTokens;
       lines.push(`[Project Scope: ${report.project.projectRoot}]`);
       lines.push(`- Calls: ${report.project.calls}`);
       lines.push(`- Cache Hits: ${report.project.cacheHits}`);
       lines.push(`- Raw Tokens: ${report.project.rawTokens}`);
       lines.push(`- Sent Tokens: ${report.project.sentTokens}`);
-      lines.push(`- Saved Tokens: ${report.project.savedTokens} (${report.savedPercent}%)`);
+      lines.push(`- Saved Tokens: ${projectSaved} (${report.savedPercent.toFixed(1)}%)`);
       const projectTools = Object.entries(report.project.tools);
       if (projectTools.length > 0) {
         lines.push("- Project Tools:");
@@ -332,7 +311,7 @@ function formatReportText(projectRoot?: string): string {
         }
       }
     } else {
-      lines.push(`[Project Scope: ${path.resolve(projectRoot)}]`);
+      lines.push(`[Project Scope: ${resolveProjectRoot(projectRoot)}]`);
       lines.push("- No metrics recorded for this project yet.");
     }
   }
@@ -372,21 +351,14 @@ function handleCachedCodeRead(
   forceRefresh: boolean,
   extractor: (resolvedPath: string) => string,
 ): CallToolResult {
-  const resolvedPath = validateTargetPath(filePath, {
-    kind: "file",
-    enforceCwdOnRelative: true,
+  const outcome = readCodeWithDiet({
+    toolName,
+    filePath,
+    symbolOrMode,
+    forceRefresh,
+    extractor,
   });
-  const rawContent = fs.readFileSync(resolvedPath, "utf8");
-  const rawTokens = estimateTokens(rawContent);
-  const extracted = extractor(resolvedPath);
-  const cacheRes = checkAndUpdateCache(resolvedPath, symbolOrMode, extracted, forceRefresh);
-  const sentTokens = estimateTokens(cacheRes.output);
-  const projectRoot = resolveProjectRoot(resolvedPath);
-
-  recordMetric(projectRoot, toolName, rawTokens, sentTokens, cacheRes.isCacheHit);
-  return textResult(
-    cacheRes.output + formatFooter(rawTokens, sentTokens, cacheRes.isCacheHit),
-  );
+  return textResult(outcome.output);
 }
 
 const server = new Server(
@@ -419,13 +391,14 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
           enforceCwdOnRelative: true,
         });
         const baselineRaw = estimateRootScanTokens(resolvedRoot);
+        const projectRoot = resolveProjectRoot(resolvedRoot);
 
         if (args.action === "read") {
           const memory = readMemory(resolvedRoot);
           const output = JSON.stringify(memory, null, 2);
           const sentTokens = estimateTokens(output);
           const rawTokens = Math.max(sentTokens, baselineRaw);
-          recordMetric(resolvedRoot, "diet_project_memory", rawTokens, sentTokens, false);
+          recordMetric(projectRoot, "diet_project_memory", rawTokens, sentTokens, false);
           return textResult(output + formatFooter(rawTokens, sentTokens, false));
         }
 
@@ -444,7 +417,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
           }),
         );
         const rawTokens = Math.max(sentTokens, baselineRaw, sentTokens + payloadTokens);
-        recordMetric(resolvedRoot, "diet_project_memory", rawTokens, sentTokens, false);
+        recordMetric(projectRoot, "diet_project_memory", rawTokens, sentTokens, false);
         return textResult(output + formatFooter(rawTokens, sentTokens, false));
       }
 
@@ -478,23 +451,18 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
         });
         validateShellCommand(args.command);
         const res = await smartExec(args.command, resolvedCwd);
-        recordMetric(resolvedCwd, "diet_smart_exec", res.rawTokens, res.sentTokens, false);
+        const projectRoot = resolveProjectRoot(resolvedCwd);
+        recordMetric(projectRoot, "diet_smart_exec", res.rawTokens, res.sentTokens, false);
         return textResult(res.output + formatFooter(res.rawTokens, res.sentTokens, false));
       }
 
       case "diet_compress_file": {
         const args = CompressFileArgsSchema.parse(safeArgs);
-        const resolvedPath = validateTargetPath(args.filePath, {
-          kind: "file",
-          enforceCwdOnRelative: true,
+        const outcome = await compressFileWithDiet({
+          filePath: args.filePath,
+          queryFocus: args.queryFocus,
         });
-        const rawContent = fs.readFileSync(resolvedPath, "utf8");
-        const rawTokens = estimateTokens(rawContent);
-        const compressed = await compressFile(resolvedPath, args.queryFocus);
-        const sentTokens = estimateTokens(compressed);
-        const projectRoot = resolveProjectRoot(resolvedPath);
-        recordMetric(projectRoot, "diet_compress_file", rawTokens, sentTokens, false);
-        return textResult(compressed + formatFooter(rawTokens, sentTokens, false));
+        return textResult(outcome.output);
       }
 
       case "diet_token_report": {
