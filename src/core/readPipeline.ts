@@ -11,6 +11,7 @@ import { compressFile } from "./semanticCompressor.js";
 import {
   checkAndUpdateCache,
   computeContentHash,
+  hasSeenFileHashInSession,
   lookupFileCache,
   type FileCacheMetadata,
 } from "./sessionCache.js";
@@ -174,6 +175,9 @@ export async function readCodeWithDiet(
     rawHash: computeContentHash(rawContent),
   };
   const forceRefresh = options.forceRefresh ?? false;
+  const fileHashAlreadySeen =
+    options.toolName === "diet_read_symbol" &&
+    hasSeenFileHashInSession(resolvedPath, fileMeta.rawHash);
 
   let cacheRes = lookupFileCache(
     resolvedPath,
@@ -203,21 +207,53 @@ export async function readCodeWithDiet(
     );
   }
 
-  const { output, sentTokens } =
-    maxTokens !== undefined
-      ? fitBodyWithFooterToMaxTokens(
-          cacheRes.output,
-          rawTokens,
-          cacheRes.isCacheHit,
-          maxTokens,
-        )
-      : buildOutputWithFooter(
-          cacheRes.output,
-          rawTokens,
-          cacheRes.isCacheHit,
-        );
+  let telemetryRawTokens = rawTokens;
+  let output: string;
+  let sentTokens: number;
+
+  if (options.toolName === "diet_read_symbol" && fileHashAlreadySeen) {
+    if (cacheRes.isCacheHit) {
+      telemetryRawTokens = Math.max(
+        estimateTokens(cacheRes.output),
+        cacheRes.cachedContentTokens ?? estimateTokens(cacheRes.output),
+      );
+      const built = buildOutputWithFooter(cacheRes.output, telemetryRawTokens, true);
+      output = built.output;
+      sentTokens = built.sentTokens;
+    } else {
+      // Subsequent distinct symbol from an already-seen file hash: do not double-count full-file rawTokens
+      let built = buildOutputWithFooter(
+        cacheRes.output,
+        estimateTokens(cacheRes.output),
+        false,
+      );
+      if (built.sentTokens !== estimateTokens(cacheRes.output)) {
+        built = buildOutputWithFooter(cacheRes.output, built.sentTokens, false);
+      }
+      telemetryRawTokens = built.sentTokens;
+      output = built.output;
+      sentTokens = built.sentTokens;
+    }
+  } else {
+    const built =
+      maxTokens !== undefined
+        ? fitBodyWithFooterToMaxTokens(
+            cacheRes.output,
+            rawTokens,
+            cacheRes.isCacheHit,
+            maxTokens,
+          )
+        : buildOutputWithFooter(
+            cacheRes.output,
+            rawTokens,
+            cacheRes.isCacheHit,
+          );
+    output = built.output;
+    sentTokens = built.sentTokens;
+  }
 
   if (
+    !(options.toolName === "diet_read_symbol" && fileHashAlreadySeen) &&
     sentTokens >= rawTokens &&
     (maxTokens === undefined || rawTokens <= maxTokens)
   ) {
@@ -237,16 +273,16 @@ export async function readCodeWithDiet(
   recordMetric(
     projectRoot,
     options.toolName,
-    rawTokens,
+    telemetryRawTokens,
     sentTokens,
     cacheRes.isCacheHit,
     cacheRes.isDiff,
   );
   return {
     output,
-    rawTokens,
+    rawTokens: telemetryRawTokens,
     sentTokens,
-    savedTokens: rawTokens - sentTokens,
+    savedTokens: telemetryRawTokens - sentTokens,
     isCacheHit: cacheRes.isCacheHit,
     isDiff: cacheRes.isDiff,
     isBypassed: false,

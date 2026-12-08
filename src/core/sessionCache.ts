@@ -9,6 +9,7 @@ export interface CacheResult {
   isDiff: boolean;
   hash: string;
   output: string;
+  cachedContentTokens?: number;
   affectedSymbols?: string[];
   changeRatio?: number;
 }
@@ -526,6 +527,28 @@ function formatSemanticDiffMessage(
   return lines.join("\n");
 }
 
+export function hasSeenFileHashInSession(
+  filePath: string,
+  rawHash: string,
+): boolean {
+  if (!rawHash) {
+    return false;
+  }
+  const normalized = normalizeProjectPath(filePath);
+  const normPath = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  const prefix = `${normPath}::`;
+
+  return withFileLockSync(getCachePath(), () => {
+    const store = loadCache();
+    for (const [key, entry] of Object.entries(store)) {
+      if (key.startsWith(prefix) && entry.rawHash === rawHash) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
 /**
  * Fast-path disk cache lookup indexed by normalized filePath + symbol/mode and verified
  * against persisted raw file hash and mtime/size metadata. Updates LRU access timestamp on hit.
@@ -563,6 +586,8 @@ export function lookupFileCache(
         isDiff: false,
         hash: existing.hash,
         output: buildCacheHitMessage(filePath, symbolOrMode, existing.hash),
+        cachedContentTokens:
+          existing.content.length > 0 ? Math.ceil(existing.content.length / 4) : undefined,
       };
     }
 
@@ -677,6 +702,8 @@ export function checkAndUpdateCache(
           isDiff: false,
           hash,
           output: buildCacheHitMessage(filePath, symbolOrMode, hash),
+          cachedContentTokens:
+            existing.content.length > 0 ? Math.ceil(existing.content.length / 4) : undefined,
         };
       }
 

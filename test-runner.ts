@@ -22,7 +22,7 @@ import {
   getReport,
   recordMetric,
 } from "./src/core/telemetry.js";
-import { smartExec } from "./src/core/terminalFilter.js";
+import { MAX_SMART_EXEC_RAW_TOKENS, smartExec } from "./src/core/terminalFilter.js";
 import { generateAgentRules } from "./src/templates/agentRules.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1387,7 +1387,114 @@ class CargoRule:
       assert.ok(rules.includes("[UPDATED - SEMANTIC DIFF]"), `${target} rules must mention [UPDATED - SEMANTIC DIFF]`);
     }
 
-    console.log(`[PASS] All 13 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
+    // 14. Test summary preservation + 4000 raw cap, symbol raw deduplication, and responsive stats table
+    console.log("[14/14] Testing test-runner summaries, 4000-token smartExec cap, symbol raw dedup & responsive stats...");
+    const home14 = path.join(tempDir, ".home-polish");
+    process.env.TOKEN_DIET_HOME = home14;
+
+    // 14a. Test summary preservation across dotnet test (PT-BR & EN), jest/vitest, pytest + 4000 cap
+    const dotnetPtScript = path.join(tempDir, "dotnet-pt.mjs");
+    fs.writeFileSync(
+      dotnetPtScript,
+      [
+        "for (let i = 0; i < 400; i++) console.log('warning CS0168: unused var v_' + i + ' in Logistics/OrderService.cs');",
+        "console.log('Resumo do teste:');",
+        "console.log('Total: 24');",
+        "console.log('Aprovado: 22');",
+        "console.log('Com falha: 1');",
+        "console.log('Ignorado: 1');",
+        "console.log('Duração: 3,4s');",
+        "console.error('  Failed CreateOrderAsync_ShouldRejectEmpty [12 ms]');",
+        "console.error('  Error: Expected 400 but got 500');",
+        "process.exit(1);",
+      ].join("\n"),
+      "utf8"
+    );
+    const dotnetPtRes = await smartExec(`node "${dotnetPtScript}"`, tempDir);
+    assert.equal(dotnetPtRes.exitCode, 1);
+    assert.equal(
+      dotnetPtRes.rawTokens,
+      MAX_SMART_EXEC_RAW_TOKENS,
+      `Huge output (>25k chars) must cap rawTokens at ${MAX_SMART_EXEC_RAW_TOKENS}, got ${dotnetPtRes.rawTokens}`
+    );
+    for (const token of ["Aprovado: 22", "Com falha: 1", "Ignorado: 1", "Total: 24", "Duração: 3,4s"]) {
+      assert.ok(dotnetPtRes.output.includes(token), `dotnet PT-BR summary must preserve '${token}'`);
+    }
+    assert.ok(!dotnetPtRes.output.includes("warning CS0168"), "Noisy compiler warnings must still be stripped");
+
+    const dotnetEnOkCmd =
+      "node -e \"for(let i=0;i<30;i++) console.log('Build step '+i); console.log('Passed! - Failed: 0, Passed: 18, Skipped: 0, Total: 18, Duration: 1.2s'); console.log('Total tests: 18'); console.log('Duration: 1.2s');\"";
+    const dotnetEnOk = await smartExec(dotnetEnOkCmd, tempDir);
+    assert.equal(dotnetEnOk.exitCode, 0);
+    assert.ok(dotnetEnOk.output.includes("Passed!"), "Exit 0 dotnet test must keep Passed! summary");
+    assert.ok(dotnetEnOk.output.includes("Total tests: 18"), "Exit 0 dotnet test must keep Total tests summary");
+
+    const jestVitestPyCmd =
+      "node -e \"console.log('Test Files  2 passed (2)'); console.log('Test Suites: 3 passed, 3 total'); console.log('Tests: 14 passed, 14 total'); console.log('=== 1 failed, 12 passed in 0.42s ==='); process.exit(1);\"";
+    const multiRunnerFail = await smartExec(jestVitestPyCmd, tempDir);
+    assert.ok(multiRunnerFail.output.includes("Test Files  2 passed (2)"), "Vitest summary must be preserved");
+    assert.ok(multiRunnerFail.output.includes("Test Suites: 3 passed, 3 total"), "Jest summary must be preserved");
+    assert.ok(multiRunnerFail.output.includes("Tests: 14 passed, 14 total"), "Jest/Vitest Tests summary must be preserved");
+    assert.ok(multiRunnerFail.output.includes("=== 1 failed, 12 passed in 0.42s ==="), "Pytest summary must be preserved");
+
+    // 14b. diet_read_symbol must NOT re-count full-file rawTokens across multiple symbols of same file
+    fs.writeFileSync(orderPath, orderContent, "utf8");
+    const sym1 = await readCodeWithDiet({
+      toolName: "diet_read_symbol",
+      filePath: orderPath,
+      symbolOrMode: "CreateOrderAsync",
+      extractor: (p) => extractSymbol(p, "CreateOrderAsync"),
+      enforceCwdOnRelative: false,
+    });
+    const sym2 = await readCodeWithDiet({
+      toolName: "diet_read_symbol",
+      filePath: orderPath,
+      symbolOrMode: "CancelOrderAsync",
+      extractor: (p) => extractSymbol(p, "CancelOrderAsync"),
+      enforceCwdOnRelative: false,
+    });
+    const sym3 = await readCodeWithDiet({
+      toolName: "diet_read_symbol",
+      filePath: orderPath,
+      symbolOrMode: "GetOrderByIdAsync",
+      extractor: (p) => extractSymbol(p, "GetOrderByIdAsync"),
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(sym1.rawTokens, orderRawTokens, "First symbol read records full file rawTokens");
+    assert.equal(sym2.rawTokens, sym2.sentTokens, "Second symbol from same file hash must not re-count full file rawTokens");
+    assert.equal(sym3.rawTokens, sym3.sentTokens, "Third symbol from same file hash must not re-count full file rawTokens");
+    const symReport = getReport(tempDir);
+    const symBucket = symReport.global.byTool.diet_read_symbol;
+    assert.ok(symBucket, "Expected diet_read_symbol telemetry bucket");
+    assert.ok(
+      symBucket.rawTokens < orderRawTokens * 2,
+      `Multi-symbol rawTokens (${symBucket.rawTokens}) must not multiply full file tokens (${orderRawTokens})`
+    );
+
+    // 14c. Responsive token-diet stats table at 80 columns
+    const deepProj = path.join(tempDir, "very", "deeply", "nested", "workspace", "my-project-root");
+    fs.mkdirSync(path.join(deepProj, ".git"), { recursive: true });
+    recordMetric(deepProj, "diet_batch_skeleton", 3200, 420, false);
+    const narrowStatsOut = fs.existsSync(distCliPath)
+      ? execFileSync(process.execPath, [distCliPath, "stats"], {
+          cwd: __dirname,
+          encoding: "utf8",
+          env: { ...process.env, TOKEN_DIET_HOME: home14, COLUMNS: "80" },
+        })
+      : execFileSync(process.execPath, [tsxCliPath, path.join(__dirname, "src", "cli.ts"), "stats"], {
+          cwd: __dirname,
+          encoding: "utf8",
+          env: { ...process.env, TOKEN_DIET_HOME: home14, COLUMNS: "80" },
+        });
+    assert.ok(narrowStatsOut.includes("my-project-root"), "Narrow stats table must display root project folder name");
+    for (const line of narrowStatsOut.split(/\r?\n/)) {
+      assert.ok(
+        line.length <= 80,
+        `Responsive stats line exceeded 80 columns (${line.length}): ${line}`
+      );
+    }
+
+    console.log(`[PASS] All 14 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
   } finally {
     if (prevTokenDietHome === undefined) {
       delete process.env.TOKEN_DIET_HOME;

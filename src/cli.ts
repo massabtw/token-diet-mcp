@@ -97,6 +97,14 @@ function formatPct(raw: number, sent: number): string {
   return `${calculateSavingsPercent(raw, sent).toFixed(1)}%`;
 }
 
+function getTerminalColumns(): number {
+  const envCols = Number.parseInt(process.env.COLUMNS ?? "", 10);
+  const cols =
+    process.stdout.columns ||
+    (Number.isFinite(envCols) && envCols > 0 ? envCols : 80);
+  return Math.max(56, cols);
+}
+
 function truncateLeft(text: string, maxLen: number): string {
   if (text.length <= maxLen) {
     return text;
@@ -107,9 +115,61 @@ function truncateLeft(text: string, maxLen: number): string {
   return `...${text.slice(-(maxLen - 3))}`;
 }
 
-function renderTable(headers: string[], rows: string[][], rightAlignCols: Set<number>): string {
+function truncateRight(text: string, maxLen: number): string {
+  if (text.length <= maxLen) {
+    return text;
+  }
+  if (maxLen <= 3) {
+    return text.slice(0, maxLen);
+  }
+  return `${text.slice(0, maxLen - 3)}...`;
+}
+
+function formatResponsiveProjectLabel(
+  projRoot: string,
+  maxWidth: number,
+  termWidth: number,
+): string {
+  if (projRoot.length <= maxWidth) {
+    return projRoot;
+  }
+  if (termWidth < 110) {
+    const cleaned = projRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+    const folderName = path.posix.basename(cleaned) || projRoot;
+    return folderName.length <= maxWidth
+      ? folderName
+      : truncateRight(folderName, maxWidth);
+  }
+  return truncateLeft(projRoot, maxWidth);
+}
+
+function renderTable(
+  headers: string[],
+  rows: string[][],
+  rightAlignCols: Set<number>,
+  termWidth: number,
+  isProjectTable = false,
+): string {
+  const numericWidths = headers.map((h, i) =>
+    i === 0 ? 0 : Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)),
+  );
+  const borderOverhead = headers.length * 3 + 1;
+  const fixedColsWidth = numericWidths.reduce((sum, w) => sum + w, 0);
+  const maxCol0Budget = Math.max(8, termWidth - borderOverhead - fixedColsWidth);
+
+  const formattedRows = rows.map((row) => {
+    const rawCol0 = row[0] ?? "";
+    const col0 = isProjectTable
+      ? formatResponsiveProjectLabel(rawCol0, maxCol0Budget, termWidth)
+      : truncateRight(rawCol0, maxCol0Budget);
+    return [col0, ...row.slice(1)];
+  });
+
   const widths = headers.map((h, i) =>
-    Math.max(h.length, ...rows.map((r) => (r[i] ?? "").length)),
+    Math.min(
+      i === 0 ? maxCol0Budget : Number.MAX_SAFE_INTEGER,
+      Math.max(h.length, ...formattedRows.map((r) => (r[i] ?? "").length)),
+    ),
   );
 
   const separator = `+${widths.map((w) => "-".repeat(w + 2)).join("+")}+`;
@@ -117,13 +177,16 @@ function renderTable(headers: string[], rows: string[][], rightAlignCols: Set<nu
     `|${cells
       .map((cell, idx) => {
         const w = widths[idx];
-        const padded = rightAlignCols.has(idx) ? cell.padStart(w, " ") : cell.padEnd(w, " ");
+        const safeCell = cell.length > w ? truncateRight(cell, w) : cell;
+        const padded = rightAlignCols.has(idx)
+          ? safeCell.padStart(w, " ")
+          : safeCell.padEnd(w, " ");
         return ` ${padded} `;
       })
       .join("|")}|`;
 
   const lines: string[] = [separator, formatRow(headers), separator];
-  for (const row of rows) {
+  for (const row of formattedRows) {
     lines.push(formatRow(row));
   }
   lines.push(separator);
@@ -179,14 +242,21 @@ function handleInit(targetDirArg?: string): void {
 }
 
 function handleStats(targetDirArg?: string): void {
+  const termWidth = getTerminalColumns();
+  const bannerWidth = Math.min(60, termWidth);
   const resolvedTarget = targetDirArg ? resolveProjectRoot(targetDirArg) : undefined;
   const report = getReport(resolvedTarget);
 
-  const scopeLabel = resolvedTarget
+  const rawScopeLabel = resolvedTarget
     ? report.project
       ? `Project (${report.project.projectRoot})`
       : `Project (${resolvedTarget} - no project calls recorded yet)`
     : "Global (All Projects)";
+  const maxScopeLen = Math.max(20, termWidth - 26);
+  const scopeLabel =
+    rawScopeLabel.length > maxScopeLen
+      ? truncateLeft(rawScopeLabel, maxScopeLen)
+      : rawScopeLabel;
 
   const summarySource = report.project
     ? {
@@ -215,19 +285,21 @@ function handleStats(targetDirArg?: string): void {
           savedPct: `${report.savedPercent.toFixed(1)}%`,
         };
 
-  console.log("============================================================");
-  console.log("                TOKEN DIET MCP - SAVINGS DASHBOARD          ");
-  console.log("============================================================");
+  const title = "TOKEN DIET MCP - SAVINGS DASHBOARD";
+  const padLeft = Math.max(0, Math.floor((bannerWidth - title.length) / 2));
+  console.log("=".repeat(bannerWidth));
+  console.log(`${" ".repeat(padLeft)}${title}`);
+  console.log("=".repeat(bannerWidth));
   console.log(`Scope                   : ${scopeLabel}`);
   console.log(`Last Updated            : ${report.global.updatedAt}`);
-  console.log("------------------------------------------------------------");
+  console.log("-".repeat(bannerWidth));
   console.log(`Total Intercepted Calls : ${formatNum(summarySource.calls)}`);
   console.log(`Cache Hits              : ${formatNum(summarySource.cacheHits)}`);
   console.log(`Original Raw Tokens     : ${formatNum(summarySource.rawTokens)}`);
   console.log(`Tokens Sent to Model    : ${formatNum(summarySource.sentTokens)}`);
   console.log(`Total Saved Tokens      : ${formatNum(summarySource.savedTokens)}`);
   console.log(`Overall Savings %       : ${summarySource.savedPct}`);
-  console.log("============================================================");
+  console.log("=".repeat(bannerWidth));
 
   if (resolvedTarget) {
     const globalSaved = report.global.rawTokens - report.global.sentTokens;
@@ -235,6 +307,14 @@ function handleStats(targetDirArg?: string): void {
       `Global Totals           : calls=${formatNum(report.global.totalCalls)} | saved=${formatNum(globalSaved)} (${formatPct(report.global.rawTokens, report.global.sentTokens)})`,
     );
   }
+
+  const useCompactHeaders = termWidth < 110;
+  const toolHeaders = useCompactHeaders
+    ? ["Tool", "Calls", "Hits", "Raw", "Sent", "Saved", "Save%"]
+    : ["Tool", "Calls", "Hits", "Raw Tokens", "Sent Tokens", "Saved Tokens", "Savings %"];
+  const projectHeaders = useCompactHeaders
+    ? ["Project", "Calls", "Hits", "Raw", "Sent", "Saved", "Save%"]
+    : ["Project", "Calls", "Hits", "Raw Tokens", "Sent Tokens", "Saved Tokens", "Savings %"];
 
   const toolsMap = report.project ? report.project.tools : report.global.byTool;
   const toolEntries = Object.entries(toolsMap).sort(
@@ -246,9 +326,11 @@ function handleStats(targetDirArg?: string): void {
     console.log("Breakdown by Tool:");
     console.log(
       renderTable(
-        ["Tool", "Calls", "Hits", "Raw Tokens", "Sent Tokens", "Saved Tokens", "Savings %"],
+        toolHeaders,
         toolEntries.map(([name, bucket]) => bucketToRow(name, bucket)),
         new Set([1, 2, 3, 4, 5, 6]),
+        termWidth,
+        false,
       ),
     );
   }
@@ -262,11 +344,11 @@ function handleStats(targetDirArg?: string): void {
     console.log("Breakdown by Project:");
     console.log(
       renderTable(
-        ["Project", "Calls", "Hits", "Raw Tokens", "Sent Tokens", "Saved Tokens", "Savings %"],
-        projectEntries.map(([projRoot, bucket]) =>
-          bucketToRow(truncateLeft(projRoot, 44), bucket),
-        ),
+        projectHeaders,
+        projectEntries.map(([projRoot, bucket]) => bucketToRow(projRoot, bucket)),
         new Set([1, 2, 3, 4, 5, 6]),
+        termWidth,
+        true,
       ),
     );
   } else {
