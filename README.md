@@ -10,8 +10,8 @@ Em vez de enviar arquivos inteiros repetidamente, despejar logs quilométricos d
 
 | Módulo | Estratégia de Otimização | Economia Típica |
 | :--- | :--- | :--- |
-| **AST & Structural Pruner** (`astPruner.ts`) | Extrai apenas o esqueleto estrutural do código (`imports`, `using`, `namespace`, `interfaces`, classes, atributos/decorators e assinaturas com `[Lstart-Lend]`), ocultando corpos com mais de 3 linhas. Suporta TypeScript/JavaScript/TSX/JSX, C# .NET e Python. | **60% – 85%** |
-| **Session Diff Cache** (`sessionCache.ts`) | Armazena hashes SHA-256 e snapshots em `~/.token-diet/session-cache.json`. Se o arquivo ou símbolo não mudou na sessão, retorna apenas `[CACHE HIT - UNCHANGED]`; se mudou, envia apenas um diff compacto linha a linha. | **90% – 98%** |
+| **AST & Structural Pruner** (`astPruner.ts`, `treeSitterAst.ts`) | Analisa AST real via `web-tree-sitter` + `tree-sitter-wasms` (100% WASM, sem C++ nativo) para **C#, TypeScript/TSX, JavaScript, Go e Python** (com fallback para outras extensões), preservando tuplas nomeadas, genéricos aninhados, attributes/decorators, records e arrow functions exportadas, com degradação progressiva por `max_tokens`. | **60% – 85%** |
+| **Session Semantic Diff Cache** (`sessionCache.ts`) | Armazena hashes SHA-256 e snapshots com limite de tamanho e limpeza LRU em `~/.token-diet/session-cache.json`. Retorna `[CACHE HIT - UNCHANGED]` quando inalterado ou `[UPDATED - SEMANTIC DIFF]` com hunk unificado (`@@ ... @@`) e símbolo afetado quando `< 35%` mudou. | **90% – 98%** |
 | **Terminal Smart Filter** (`terminalFilter.ts`) | Executa builds, testes e linters (`timeout` 120s, buffer 10MB). Em **Exit 0**, suprime logs verbosos em 1 linha; em **Exit != 0**, remove warnings repetitivos e preserva somente erros reais e até 5 linhas de stack trace (máximo de 60 linhas). | **75% – 99%** |
 | **Semantic Compressor** (`semanticCompressor.ts`) | Comprime JSONs grandes mantendo o esquema estrutural e apenas o primeiro item de arrays (`[0]` + contagem de itens omitidos). Para Markdown, SQL e logs de texto, extrai cabeçalhos, blocos `CREATE TABLE` e trechos alinhados a `queryFocus` (com aceleração opcional via Groq `llama-3.1-8b-instant` quando `GROQ_API_KEY` está configurada). | **80% – 95%** |
 | **Project Memory Manager** (`memoryManager.ts`) | Mantém `.agent-memory.json` na raiz do projeto com stack detectada, arquivos-chave e até 12 decisões arquiteturais deduplicadas (<150 tokens no bootstrap inicial), evitando varreduras caras de diretórios. | **70% – 90%** |
@@ -19,29 +19,33 @@ Em vez de enviar arquivos inteiros repetidamente, despejar logs quilométricos d
 
 ---
 
-## Tools MCP Disponíveis (6 ferramentas)
+## Tools MCP Disponíveis (7 ferramentas)
 
 1. **`diet_project_memory`**
    - **Parâmetros:** `projectRoot` (string), `action` (`"read" | "upsert"`), `stack?` (string), `keyFiles?` (`Record<string, string>`), `decision?` (string).
    - **Uso:** Carrega ou atualiza o mapa persistente `.agent-memory.json` do projeto em menos de 150 tokens (com detecção automática inicial de `package.json`, `*.csproj`, `*.sln`, `docker-compose.yml`, `tsconfig.json`, `pyproject.toml` e `requirements.txt`).
 
 2. **`diet_read_skeleton`**
-   - **Parâmetros:** `filePath` (string), `forceRefresh?` (boolean).
-   - **Uso:** Retorna apenas assinaturas, declarações de tipos, decorators/atributos e intervalos de linha `[Lstart-Lend]` de arquivos de código sem enviar o corpo de métodos/funções longas. Integrado ao cache SHA-256 de sessão.
+   - **Parâmetros:** `filePath` (string), `forceRefresh?` (boolean), `max_tokens?` (number).
+   - **Uso:** Extrai skeleton por AST real (`web-tree-sitter` WASM) com assinaturas, atributos/decorators e intervalos `[Lstart-Lend]`. Quando `max_tokens` é informado, aplica degradação progressiva (remove comentários/XML docs → oculta `private`/`internal` → assinaturas públicas compactas). Integrado ao cache semântico SHA-256.
 
-3. **`diet_read_symbol`**
+3. **`diet_batch_skeleton`**
+   - **Parâmetros:** `paths` (`string[]`), `max_tokens?` (number, padrão `3000`), `forceRefresh?` (boolean).
+   - **Uso:** Retorna skeletons de múltiplos arquivos em uma única chamada (reduzindo turnos ao explorar múltiplas camadas de uma feature), respeitando o orçamento `max_tokens` via cache hit/diff semântico e degradação progressiva automática.
+
+4. **`diet_read_symbol`**
    - **Parâmetros:** `filePath` (string), `symbolName` (string), `forceRefresh?` (boolean).
-   - **Uso:** Extrai com precisão apenas a classe, método, função ou componente solicitado, incluindo até 3 linhas de atributos/comentários acima e numeração real de linhas (`123: código`). Em leituras subsequentes sem alteração, retorna `[CACHE HIT - UNCHANGED]`.
+   - **Uso:** Extrai com precisão apenas a classe, método, função ou componente solicitado, incluindo attributes/decorators, até 3 linhas de contexto acima e numeração real de linhas (`123: código`). Em leituras subsequentes sem alteração, retorna `[CACHE HIT - UNCHANGED]`.
 
-4. **`diet_smart_exec`**
+5. **`diet_smart_exec`**
    - **Parâmetros:** `command` (string), `cwd` (string).
    - **Uso:** Executa comandos de terminal (`dotnet build`, `npm run build`, `npx tsc`, `pytest`, etc.) filtrando saídas verbosas. Sucesso (Exit 0) retorna confirmação enxuta; falhas retornam exclusivamente mensagens de erro deduplicadas e stack trace resumido.
 
-5. **`diet_compress_file`**
+6. **`diet_compress_file`**
    - **Parâmetros:** `filePath` (string), `queryFocus?` (string).
    - **Uso:** Comprime arquivos JSON extensos, dumps SQL ou documentações longas. Informe `queryFocus` para priorizar tabelas, endpoints ou seções específicas do arquivo.
 
-6. **`diet_token_report`**
+7. **`diet_token_report`**
    - **Parâmetros:** `projectRoot?` (string).
    - **Uso:** Exibe o relatório consolidado de economia de tokens (chamadas interceptadas, cache hits, tokens brutos vs. enviados, economia por ferramenta e por projeto).
 

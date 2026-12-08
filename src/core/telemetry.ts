@@ -12,6 +12,7 @@ export interface MetricBucket {
   sentTokens: number;
   savedTokens: number;
   cacheHits: number;
+  semanticDiffs?: number;
 }
 
 export interface ProjectTelemetry extends MetricBucket {
@@ -46,6 +47,7 @@ function createEmptyBucket(): MetricBucket {
     sentTokens: 0,
     savedTokens: 0,
     cacheHits: 0,
+    semanticDiffs: 0,
   };
 }
 
@@ -103,6 +105,7 @@ function normalizeBucket(raw: unknown): MetricBucket {
     sentTokens,
     savedTokens: rawTokens - sentTokens,
     cacheHits: safeNonNegNumber(obj.cacheHits),
+    semanticDiffs: safeNonNegNumber(obj.semanticDiffs),
   };
 }
 
@@ -112,6 +115,7 @@ function mergeBucket(target: MetricBucket, source: MetricBucket): void {
   target.sentTokens += source.sentTokens;
   target.savedTokens = target.rawTokens - target.sentTokens;
   target.cacheHits += source.cacheHits;
+  target.semanticDiffs = (target.semanticDiffs ?? 0) + (source.semanticDiffs ?? 0);
 }
 
 function mergeProjectTelemetry(target: ProjectTelemetry, source: ProjectTelemetry): void {
@@ -242,6 +246,7 @@ function addToBucket(
   rawTokens: number,
   sentTokens: number,
   isCacheHit: boolean,
+  isDiff = false,
 ): void {
   bucket.calls += 1;
   bucket.rawTokens += rawTokens;
@@ -249,6 +254,9 @@ function addToBucket(
   bucket.savedTokens = bucket.rawTokens - bucket.sentTokens;
   if (isCacheHit) {
     bucket.cacheHits += 1;
+  }
+  if (isDiff) {
+    bucket.semanticDiffs = (bucket.semanticDiffs ?? 0) + 1;
   }
 }
 
@@ -272,6 +280,7 @@ export function recordMetric(
   rawTokens: number,
   sentTokens: number,
   isCacheHit = false,
+  isDiff = false,
 ): TelemetryData {
   const normRoot = resolveProjectRoot(projectRoot || process.cwd());
   const safeToolName = isSafePropertyKey(toolName) ? toolName : "unknown_tool";
@@ -298,7 +307,7 @@ export function recordMetric(
         configurable: true,
       });
     }
-    addToBucket(data.byTool[safeToolName], safeRaw, safeSent, isCacheHit);
+    addToBucket(data.byTool[safeToolName], safeRaw, safeSent, isCacheHit, isDiff);
 
     if (isSafePropertyKey(normRoot)) {
       if (!Object.hasOwn(data.byProject, normRoot)) {
@@ -310,7 +319,7 @@ export function recordMetric(
         });
       }
       const projectEntry = data.byProject[normRoot];
-      addToBucket(projectEntry, safeRaw, safeSent, isCacheHit);
+      addToBucket(projectEntry, safeRaw, safeSent, isCacheHit, isDiff);
 
       if (!Object.hasOwn(projectEntry.tools, safeToolName)) {
         Object.defineProperty(projectEntry.tools, safeToolName, {
@@ -325,6 +334,7 @@ export function recordMetric(
         safeRaw,
         safeSent,
         isCacheHit,
+        isDiff,
       );
     }
 

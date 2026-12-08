@@ -59,13 +59,15 @@ Este projeto utiliza o servidor MCP **token-diet** (\`.vscode/mcp.json\`). Você
 - **REGRA 1:** Sempre inicie qualquer tarefa chamando a tool MCP \`diet_project_memory\` com \`action="read"\` antes de listar pastas ou buscar arquivos.
 - Passe o caminho raiz absoluto do projeto em \`projectRoot\`. Isso carrega a stack, arquivos-chave e decisões arquiteturais em menos de 150 tokens, evitando scans exploratórios caros.
 
-### REGRA 2 — Leitura Cirúrgica por AST (Proibida Leitura Integral)
-- **REGRA 2:** É estritamente proibido ler arquivos de código inteiros (>80 linhas) diretamente. Sempre chame \`diet_read_skeleton\` primeiro para ver as assinaturas e depois \`diet_read_symbol\` apenas no método/classe que precisa alterar.
+### REGRA 2 — Leitura Cirúrgica por AST e Batch Skeleton (Proibida Leitura Integral)
+- **REGRA 2:** É estritamente proibido ler arquivos de código inteiros (>80 linhas) diretamente.
+- **Exploração multi-camada:** Ao explorar múltiplas camadas de uma feature (ex.: Controller + Service + Repository + DTO + Component), prefira **\`diet_batch_skeleton\`** passando todos os caminhos em \`paths\` (com \`max_tokens\` opcional, padrão \`3000\`) para obter todos os skeletons em uma única chamada e evitar turnos extras.
+- **Arquivo único e método alvo:** Para um único arquivo use \`diet_read_skeleton\` (com \`max_tokens\` opcional quando houver restrição de orçamento) e depois chame \`diet_read_symbol\` apenas no método/classe que precisa alterar.
 - Use o intervalo de linhas (\`[Lstart-Lend]\`) e as linhas numeradas retornadas por \`diet_read_symbol\` para aplicar edições precisas sem carregar código morto ou irrelevante.
 
-### REGRA 3 — Cache de Sessão e Prevenção de Releitura
+### REGRA 3 — Cache de Sessão, Diff Semântico e Prevenção de Releitura
 - **REGRA 3:** Nunca releia um arquivo que já foi lido na mesma sessão.
-- As tools \`diet_read_skeleton\` e \`diet_read_symbol\` mantêm cache por hash SHA-256 e retornam \`[CACHE HIT - UNCHANGED]\` ou diffs compactos quando você solicita algo já presente na janela de contexto. Confie no conteúdo já carregado e use \`forceRefresh: true\` apenas quando estritamente necessário.
+- As tools \`diet_read_skeleton\`, \`diet_batch_skeleton\` e \`diet_read_symbol\` mantêm cache persistente por hash SHA-256 e retornam \`[CACHE HIT - UNCHANGED]\` ou diffs unificados \`[UPDATED - SEMANTIC DIFF]\` (mostrando apenas o bloco alterado e o símbolo afetado) quando o arquivo muda pouco. Confie no conteúdo já carregado e use \`forceRefresh: true\` apenas quando estritamente necessário.
 
 ### REGRA 4 — Filtragem Inteligente de Terminal, Builds e Testes
 - **REGRA 4:** Para executar builds, testes ou linters (\`dotnet build\`, \`npm run build\`, \`npx tsc\`, \`pytest\`), use obrigatoriamente a tool \`diet_smart_exec\` para filtrar logs verbosos.

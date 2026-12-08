@@ -1,6 +1,32 @@
 import fs from "node:fs";
 import path from "node:path";
 import { validateTargetPath } from "./security.js";
+import { estimateTokens } from "./telemetry.js";
+import {
+  analyzeWithTreeSitter,
+  enforceTokenBudget,
+  renderAstSkeleton,
+  type AstSymbolInfo,
+  type SkeletonDetailLevel,
+  type SymbolVisibility,
+} from "./treeSitterAst.js";
+
+export type { SkeletonDetailLevel, SymbolVisibility };
+
+export interface ExtractSkeletonOptions {
+  maxTokens?: number;
+  detailLevel?: SkeletonDetailLevel;
+}
+
+export interface SymbolRangeInfo {
+  name: string;
+  qualifiedName?: string;
+  kind: string;
+  startLine: number;
+  endLine: number;
+  visibility?: SymbolVisibility;
+  isContainer?: boolean;
+}
 
 type Language = "python" | "csharp" | "tsjs" | "brace";
 
@@ -2504,13 +2530,214 @@ function parseFileSymbolsAndEdits(filePath: string): {
   return { lang, source, lines, symbols, skeletonText };
 }
 
-export function extractSkeleton(filePath: string): string {
+function stripCommentsFromSkeletonText(text: string): string {
+  return text
+    .replace(/^[ \t]*\/\/\/?.*$/gm, "")
+    .replace(/^[ \t]*#.*$/gm, "")
+    .replace(/\/\*[\s\S]*?\*\//g, (match) =>
+      match.includes("[") && match.includes("lines hidden") ? match : "",
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function degradeFallbackSkeleton(
+  skeleton: string,
+  level: SkeletonDetailLevel,
+  maxTokens?: number,
+): string {
+  if (level === 0) {
+    return maxTokens !== undefined ? enforceTokenBudget(skeleton, maxTokens) : skeleton;
+  }
+
+  let current = stripCommentsFromSkeletonText(skeleton);
+
+  if (level >= 2) {
+    const lines = current.split("\n");
+    const kept: string[] = [];
+    let omitted = 0;
+    for (const line of lines) {
+      if (/^\s*(?:\[L\d+-L\d+\]\s*)?(?:private|internal)\b/.test(line)) {
+        omitted++;
+        continue;
+      }
+      kept.push(line);
+    }
+    current = kept.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    if (omitted > 0) {
+      current = `${current}\n// [${omitted} private/internal member(s) omitted]`;
+    }
+  }
+
+  if (level === 3) {
+    const sigLines = current
+      .split("\n")
+      .filter((line) => /\[L\d+-L\d+\]/.test(line) && !/^\s*(?:\[L\d+-L\d+\]\s*)?(?:private|internal)\b/.test(line));
+    if (sigLines.length > 0) {
+      current = `// [Compact public signatures - max_tokens budget applied]\n${sigLines.join("\n")}`;
+    }
+  }
+
+  return maxTokens !== undefined ? enforceTokenBudget(current, maxTokens) : current;
+}
+
+/**
+ * Extract structural AST skeleton for a source file.
+ * Uses real web-tree-sitter WASM AST for C#, TS/TSX, JS, Go, and Python,
+ * falling back to the legacy parser for unsupported extensions.
+ * Automatically applies progressive degradation (Levels 0 -> 1 -> 2 -> 3) when `maxTokens` is set.
+ */
+export async function extractSkeleton(
+  filePath: string,
+  options?: ExtractSkeletonOptions,
+): Promise<string> {
+  const { source } = readNormalizedFile(filePath);
+  const maxTokens = options?.maxTokens;
+  const astAnalysis = await analyzeWithTreeSitter(filePath, source);
+
+  if (astAnalysis) {
+    if (options?.detailLevel !== undefined) {
+      return renderAstSkeleton(astAnalysis, options.detailLevel, maxTokens);
+    }
+
+    if (maxTokens !== undefined) {
+      for (const level of [0, 1, 2, 3] as const) {
+        const candidate = renderAstSkeleton(astAnalysis, level);
+        if (estimateTokens(candidate) <= maxTokens) {
+          return candidate;
+        }
+      }
+      return renderAstSkeleton(astAnalysis, 3, maxTokens);
+    }
+
+    return renderAstSkeleton(astAnalysis, 0);
+  }
+
   const { skeletonText } = parseFileSymbolsAndEdits(filePath);
+  if (options?.detailLevel !== undefined) {
+    return degradeFallbackSkeleton(skeletonText, options.detailLevel, maxTokens);
+  }
+  if (maxTokens !== undefined) {
+    for (const level of [0, 1, 2, 3] as const) {
+      const candidate = degradeFallbackSkeleton(skeletonText, level);
+      if (estimateTokens(candidate) <= maxTokens) {
+        return candidate;
+      }
+    }
+    return degradeFallbackSkeleton(skeletonText, 3, maxTokens);
+  }
+
   return skeletonText;
 }
 
-export function extractSymbol(filePath: string, symbolName: string): string {
-  const { lang, lines, symbols } = parseFileSymbolsAndEdits(filePath);
+/**
+ * Extract symbol spans from a source file via Tree-sitter AST (or legacy fallback).
+ */
+export async function extractFileSymbols(filePath: string): Promise<SymbolRangeInfo[]> {
+  const { source } = readNormalizedFile(filePath);
+  const astAnalysis = await analyzeWithTreeSitter(filePath, source);
+  if (astAnalysis) {
+    return astAnalysis.symbols.map((s) => ({
+      name: s.name,
+      qualifiedName: s.qualifiedName,
+      kind: s.kind,
+      startLine: s.startLine,
+      endLine: s.endLine,
+      visibility: s.visibility,
+      isContainer: s.isContainer,
+    }));
+  }
+
+  const { symbols } = parseFileSymbolsAndEdits(filePath);
+  return symbols.map((s) => ({
+    name: s.name,
+    kind: s.kind,
+    startLine: s.startLine,
+    endLine: s.endLine,
+    isContainer: CONTAINER_KEYWORDS.has(s.kind),
+  }));
+}
+
+function findAstSymbolMatch(
+  symbols: AstSymbolInfo[],
+  symbolName: string,
+): AstSymbolInfo | undefined {
+  const topOrMember = symbols.filter((s) => !s.isNested);
+  const nested = symbols.filter((s) => s.isNested);
+  const targetLower = symbolName.toLowerCase();
+
+  const matchList = (
+    list: AstSymbolInfo[],
+    exact: boolean,
+    byQualified: boolean,
+  ): AstSymbolInfo | undefined => {
+    const candidates = list.filter((s) => {
+      const candidateName = byQualified ? (s.qualifiedName ?? s.name) : s.name;
+      return exact
+        ? candidateName === symbolName
+        : candidateName.toLowerCase() === targetLower;
+    });
+    if (candidates.length === 0) return undefined;
+    return candidates.find((c) => c.hasBody) ?? candidates[0];
+  };
+
+  return (
+    matchList(topOrMember, true, true) ??
+    matchList(topOrMember, true, false) ??
+    matchList(nested, true, true) ??
+    matchList(nested, true, false) ??
+    matchList(topOrMember, false, true) ??
+    matchList(topOrMember, false, false) ??
+    matchList(nested, false, true) ??
+    matchList(nested, false, false)
+  );
+}
+
+export async function extractSymbol(
+  filePath: string,
+  symbolName: string,
+): Promise<string> {
+  const { source, lines } = readNormalizedFile(filePath);
+  const astAnalysis = await analyzeWithTreeSitter(filePath, source);
+
+  if (astAnalysis) {
+    const match = findAstSymbolMatch(astAnalysis.symbols, symbolName);
+    if (!match) {
+      const available = Array.from(
+        new Set(astAnalysis.symbols.map((s) => s.name)),
+      ).filter(Boolean);
+      const listText = available.length > 0 ? available.join(", ") : "(none detected)";
+      throw new Error(
+        `Symbol '${symbolName}' not found in ${filePath}. Detected symbols: ${listText}`,
+      );
+    }
+
+    const contextLang: Language =
+      astAnalysis.langId === "python"
+        ? "python"
+        : astAnalysis.langId === "c_sharp"
+          ? "csharp"
+          : astAnalysis.langId === "go"
+            ? "brace"
+            : "tsjs";
+    const startLine = findContextStartLine(
+      astAnalysis.lines,
+      match.startLine,
+      contextLang,
+    );
+    const endLine = Math.min(
+      astAnalysis.lines.length,
+      Math.max(startLine, match.endLine),
+    );
+
+    const numbered: string[] = [];
+    for (let ln = startLine; ln <= endLine; ln++) {
+      numbered.push(`${ln}: ${astAnalysis.lines[ln - 1]}`);
+    }
+    return numbered.join("\n");
+  }
+
+  const { lang, symbols } = parseFileSymbolsAndEdits(filePath);
 
   const topOrMember = symbols.filter((s) => !s.isNested);
   const nested = symbols.filter((s) => s.isNested);

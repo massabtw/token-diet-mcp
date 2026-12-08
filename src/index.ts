@@ -14,7 +14,12 @@ import { z } from "zod";
 import { extractSkeleton, extractSymbol } from "./core/astPruner.js";
 import { readMemory, upsertMemory } from "./core/memoryManager.js";
 import { resolveProjectRoot } from "./core/projectRoot.js";
-import { compressFileWithDiet, readCodeWithDiet } from "./core/readPipeline.js";
+import {
+  compressFileWithDiet,
+  DEFAULT_BATCH_MAX_TOKENS,
+  readBatchSkeletonsWithDiet,
+  readCodeWithDiet,
+} from "./core/readPipeline.js";
 import { validateShellCommand, validateTargetPath } from "./core/security.js";
 import {
   calculateSavingsPercent,
@@ -52,6 +57,18 @@ const ProjectMemoryArgsSchema = z
 const ReadSkeletonArgsSchema = z
   .object({
     filePath: nonEmptyString("filePath"),
+    forceRefresh: z.boolean().optional(),
+    max_tokens: z.number().int().positive().max(100_000).optional(),
+  })
+  .strict();
+
+const BatchSkeletonArgsSchema = z
+  .object({
+    paths: z
+      .array(nonEmptyString("paths[]"))
+      .min(1, "paths must contain at least 1 file")
+      .max(50, "paths supports at most 50 files per batch"),
+    max_tokens: z.number().int().positive().max(100_000).optional(),
     forceRefresh: z.boolean().optional(),
   })
   .strict();
@@ -122,7 +139,7 @@ const TOOLS: Tool[] = [
   {
     name: "diet_read_skeleton",
     description:
-      "Extract a pruned structural AST/signature skeleton of a source file with [Lstart-Lend] ranges and hidden method bodies, cached via SHA-256 diffing.",
+      "Extract a pruned structural AST/signature skeleton (web-tree-sitter WASM for C#, TS/TSX, JS, Go, Python; fallback for others) with [Lstart-Lend] ranges, hidden bodies, SHA-256 semantic diffing, and optional max_tokens progressive degradation.",
     inputSchema: {
       type: "object",
       properties: {
@@ -134,8 +151,40 @@ const TOOLS: Tool[] = [
           type: "boolean",
           description: "Bypass session cache hit/diff response and return full skeleton.",
         },
+        max_tokens: {
+          type: "number",
+          description:
+            "Optional token budget ceiling. Progressively degrades output (1: strip comments/XML docs, 2: hide private/internal members, 3: compact public signatures) to fit.",
+        },
       },
       required: ["filePath"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "diet_batch_skeleton",
+    description:
+      `Extract structural AST skeletons for multiple source files in a single call within a shared max_tokens budget (default: ${DEFAULT_BATCH_MAX_TOKENS}), using session cache hits/semantic diffs and progressive degradation across files. Prefer this when exploring multiple layers of a feature.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        paths: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: 50,
+          description: "List of source file paths to inspect in a single batch.",
+        },
+        max_tokens: {
+          type: "number",
+          description: `Optional total token budget ceiling across all returned skeletons (defaults to ${DEFAULT_BATCH_MAX_TOKENS}).`,
+        },
+        forceRefresh: {
+          type: "boolean",
+          description: "Bypass session cache hit/diff responses and recompute skeletons.",
+        },
+      },
+      required: ["paths"],
       additionalProperties: false,
     },
   },
@@ -269,7 +318,9 @@ function textResult(text: string, isError = false): CallToolResult {
 function formatBucketLine(name: string, bucket: MetricBucket): string {
   const saved = bucket.rawTokens - bucket.sentTokens;
   const pct = calculateSavingsPercent(bucket.rawTokens, bucket.sentTokens).toFixed(1);
-  return `- ${name}: calls=${bucket.calls}, cacheHits=${bucket.cacheHits}, raw=${bucket.rawTokens}, sent=${bucket.sentTokens}, saved=${saved} (${pct}%)`;
+  const diffSuffix =
+    (bucket.semanticDiffs ?? 0) > 0 ? `, diffs=${bucket.semanticDiffs}` : "";
+  return `- ${name}: calls=${bucket.calls}, cacheHits=${bucket.cacheHits}${diffSuffix}, raw=${bucket.rawTokens}, sent=${bucket.sentTokens}, saved=${saved} (${pct}%)`;
 }
 
 function formatReportText(projectRoot?: string): string {
@@ -344,18 +395,20 @@ function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function handleCachedCodeRead(
+async function handleCachedCodeRead(
   toolName: "diet_read_skeleton" | "diet_read_symbol",
   filePath: string,
   symbolOrMode: string,
   forceRefresh: boolean,
-  extractor: (resolvedPath: string) => string,
-): CallToolResult {
-  const outcome = readCodeWithDiet({
+  extractor: (resolvedPath: string) => Promise<string> | string,
+  maxTokens?: number,
+): Promise<CallToolResult> {
+  const outcome = await readCodeWithDiet({
     toolName,
     filePath,
     symbolOrMode,
     forceRefresh,
+    maxTokens,
     extractor,
   });
   return textResult(outcome.output);
@@ -423,18 +476,35 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
 
       case "diet_read_skeleton": {
         const args = ReadSkeletonArgsSchema.parse(safeArgs);
-        return handleCachedCodeRead(
+        const bodyBudget =
+          args.max_tokens !== undefined
+            ? args.max_tokens > 32
+              ? args.max_tokens - 26
+              : args.max_tokens
+            : undefined;
+        return await handleCachedCodeRead(
           "diet_read_skeleton",
           args.filePath,
           "skeleton",
           args.forceRefresh ?? false,
-          (resolvedPath) => extractSkeleton(resolvedPath),
+          (resolvedPath) => extractSkeleton(resolvedPath, { maxTokens: bodyBudget }),
+          args.max_tokens,
         );
+      }
+
+      case "diet_batch_skeleton": {
+        const args = BatchSkeletonArgsSchema.parse(safeArgs);
+        const outcome = await readBatchSkeletonsWithDiet({
+          paths: args.paths,
+          maxTokens: args.max_tokens,
+          forceRefresh: args.forceRefresh ?? false,
+        });
+        return textResult(outcome.output);
       }
 
       case "diet_read_symbol": {
         const args = ReadSymbolArgsSchema.parse(safeArgs);
-        return handleCachedCodeRead(
+        return await handleCachedCodeRead(
           "diet_read_symbol",
           args.filePath,
           args.symbolName,

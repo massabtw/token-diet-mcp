@@ -8,9 +8,13 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { extractSkeleton, extractSymbol } from "./src/core/astPruner.js";
 import { readMemory, upsertMemory } from "./src/core/memoryManager.js";
 import { normalizeProjectPath, resolveProjectRoot } from "./src/core/projectRoot.js";
-import { compressFileWithDiet, readCodeWithDiet } from "./src/core/readPipeline.js";
+import {
+  compressFileWithDiet,
+  readBatchSkeletonsWithDiet,
+  readCodeWithDiet,
+} from "./src/core/readPipeline.js";
 import { compressFile } from "./src/core/semanticCompressor.js";
-import { checkAndUpdateCache } from "./src/core/sessionCache.js";
+import { checkAndUpdateCache, MAX_CACHE_ENTRIES } from "./src/core/sessionCache.js";
 import {
   calculateSavingsPercent,
   estimateTokens,
@@ -19,6 +23,7 @@ import {
   recordMetric,
 } from "./src/core/telemetry.js";
 import { smartExec } from "./src/core/terminalFilter.js";
+import { generateAgentRules } from "./src/templates/agentRules.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -532,9 +537,9 @@ async function runTests(): Promise<void> {
     );
 
     // 1. Test extractSkeleton on OrderService.cs and Dashboard.tsx (> 60% savings on BOTH)
-    console.log("[1/10] Testing AST extractSkeleton on OrderService.cs and Dashboard.tsx...");
+    console.log("[1/13] Testing AST extractSkeleton on OrderService.cs and Dashboard.tsx...");
     const orderRawTokens = estimateTokens(orderContent);
-    const orderSkeleton = extractSkeleton(orderPath);
+    const orderSkeleton = await extractSkeleton(orderPath);
     const orderSkeletonTokens = estimateTokens(orderSkeleton);
     const orderSkeletonSavings = 1 - orderSkeletonTokens / orderRawTokens;
 
@@ -548,7 +553,7 @@ async function runTests(): Promise<void> {
     recordMetric(tempDir, "diet_read_skeleton", orderRawTokens, orderSkeletonTokens, false);
 
     const dashboardRawTokens = estimateTokens(dashboardContent);
-    const dashboardSkeleton = extractSkeleton(dashboardPath);
+    const dashboardSkeleton = await extractSkeleton(dashboardPath);
     const dashboardSkeletonTokens = estimateTokens(dashboardSkeleton);
     const dashboardSkeletonSavings = 1 - dashboardSkeletonTokens / dashboardRawTokens;
 
@@ -565,8 +570,8 @@ async function runTests(): Promise<void> {
     );
 
     // 2. Test extractSymbol + sessionCache (1st miss, 2nd cache hit > 90% savings)
-    console.log("[2/10] Testing extractSymbol + checkAndUpdateCache...");
-    const symbolCode = extractSymbol(orderPath, "CreateOrderAsync");
+    console.log("[2/13] Testing extractSymbol + checkAndUpdateCache...");
+    const symbolCode = await extractSymbol(orderPath, "CreateOrderAsync");
     assert.ok(symbolCode.includes("CreateOrderAsync"), "Extracted symbol must contain CreateOrderAsync");
     assert.ok(symbolCode.includes("[HttpPost]"), "Extracted symbol must include attribute decorator above method");
     assert.ok(/^\d+:\s+/m.test(symbolCode), "Extracted symbol lines must be 1-based numbered");
@@ -804,7 +809,7 @@ async function runTests(): Promise<void> {
     assert.equal(healedReport.savedPercent, -20);
 
     // 8. Small-file bypass & anti-overhead passthrough
-    console.log("[8/10] Testing small-file bypass (<150 tokens) & anti-overhead passthrough...");
+    console.log("[8/13] Testing small-file bypass (<150 tokens) & anti-overhead passthrough...");
     const home8 = path.join(tempDir, ".home-bypass");
     process.env.TOKEN_DIET_HOME = home8;
 
@@ -812,7 +817,7 @@ async function runTests(): Promise<void> {
     const smallTsContent = "export function add(a: number, b: number): number {\n  return a + b;\n}\n";
     fs.writeFileSync(smallTsPath, smallTsContent, "utf8");
 
-    const smallReadOutcome = readCodeWithDiet({
+    const smallReadOutcome = await readCodeWithDiet({
       toolName: "diet_read_skeleton",
       filePath: smallTsPath,
       symbolOrMode: "skeleton",
@@ -846,7 +851,7 @@ async function runTests(): Promise<void> {
     ).join("\n");
     fs.writeFileSync(oneLinerPath, oneLinerContent, "utf8");
 
-    const antiOverheadOutcome = readCodeWithDiet({
+    const antiOverheadOutcome = await readCodeWithDiet({
       toolName: "diet_read_skeleton",
       filePath: oneLinerPath,
       symbolOrMode: "skeleton",
@@ -915,17 +920,17 @@ async function runTests(): Promise<void> {
     assert.equal(scopedFrontendReport.project?.calls, 3);
 
     // 10. Persisted disk Cache Hit across reads/processes & invalidation on modification
-    console.log("[10/10] Testing persisted disk cache hits across processes & invalidation on edit...");
+    console.log("[10/13] Testing persisted disk cache hits across processes & invalidation on edit...");
     const home10 = path.join(tempDir, ".home-cache");
     process.env.TOKEN_DIET_HOME = home10;
 
     let extractorCalls = 0;
-    const countingSkeleton = (p: string): string => {
+    const countingSkeleton = async (p: string): Promise<string> => {
       extractorCalls += 1;
       return extractSkeleton(p);
     };
 
-    const read1 = readCodeWithDiet({
+    const read1 = await readCodeWithDiet({
       toolName: "diet_read_skeleton",
       filePath: orderPath,
       symbolOrMode: "skeleton",
@@ -940,15 +945,16 @@ async function runTests(): Promise<void> {
     assert.ok(fs.existsSync(diskCachePath), "session-cache.json must be persisted on disk");
     const persistedStore = JSON.parse(fs.readFileSync(diskCachePath, "utf8")) as Record<
       string,
-      { fileMtimeMs?: number; fileSize?: number; rawHash?: string }
+      { fileMtimeMs?: number; fileSize?: number; rawHash?: string; lastAccessedMs?: number }
     >;
     const orderCacheEntry = Object.values(persistedStore)[0];
     assert.ok(orderCacheEntry, "Persisted cache entry must exist");
     assert.equal(typeof orderCacheEntry.fileMtimeMs, "number");
     assert.equal(typeof orderCacheEntry.fileSize, "number");
     assert.equal(typeof orderCacheEntry.rawHash, "string");
+    assert.equal(typeof orderCacheEntry.lastAccessedMs, "number");
 
-    const read2 = readCodeWithDiet({
+    const read2 = await readCodeWithDiet({
       toolName: "diet_read_skeleton",
       filePath: orderPath,
       symbolOrMode: "skeleton",
@@ -966,7 +972,7 @@ async function runTests(): Promise<void> {
     const crossProcScript = [
       `import { readCodeWithDiet } from ${JSON.stringify(readPipelineUrl)};`,
       `import { extractSkeleton } from ${JSON.stringify(astPrunerUrl)};`,
-      `const res = readCodeWithDiet({ toolName: 'diet_read_skeleton', filePath: ${JSON.stringify(orderPath)}, symbolOrMode: 'skeleton', extractor: (p) => extractSkeleton(p), enforceCwdOnRelative: false });`,
+      `const res = await readCodeWithDiet({ toolName: 'diet_read_skeleton', filePath: ${JSON.stringify(orderPath)}, symbolOrMode: 'skeleton', extractor: (p) => extractSkeleton(p), enforceCwdOnRelative: false });`,
       "console.log(JSON.stringify({ isCacheHit: res.isCacheHit, isBypassed: res.isBypassed }));",
     ].join("\n");
     const crossProcStdout = execFileSync(process.execPath, ["--input-type=module", "-e", crossProcScript], {
@@ -985,7 +991,7 @@ async function runTests(): Promise<void> {
     );
     fs.writeFileSync(orderPath, modifiedOrderContent, "utf8");
 
-    const read3 = readCodeWithDiet({
+    const read3 = await readCodeWithDiet({
       toolName: "diet_read_skeleton",
       filePath: orderPath,
       symbolOrMode: "skeleton",
@@ -995,7 +1001,7 @@ async function runTests(): Promise<void> {
     assert.equal(read3.isCacheHit, false, "Modified file must invalidate persisted cache");
     assert.equal(extractorCalls, 2);
 
-    const read4 = readCodeWithDiet({
+    const read4 = await readCodeWithDiet({
       toolName: "diet_read_skeleton",
       filePath: orderPath,
       symbolOrMode: "skeleton",
@@ -1032,7 +1038,356 @@ async function runTests(): Promise<void> {
     });
     assert.equal(comp3.isCacheHit, false, "Modified catalog.json must invalidate compressFileWithDiet cache");
 
-    console.log(`[PASS] All 10 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
+    // 11. Real WASM AST for modern C# tuples/generics/attributes/records, TS/Go/Python, fallback & max_tokens degradation
+    console.log("[11/13] Testing web-tree-sitter WASM AST (C# tuples/attributes, TS, Go, Python, fallback & max_tokens)...");
+    const modernCsPath = path.join(tempDir, "CargoController.cs");
+    const modernCsContent = `using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+
+namespace Logistics.Cargo
+{
+    public sealed record CargoRangeDto(int MinTemp, int MaxTemp, string Unit);
+
+    /// <summary>
+    /// Controller responsible for cargo temperature rules and dispatch validation.
+    /// </summary>
+    [ApiController]
+    [Authorize]
+    public class CargoController : ControllerBase
+    {
+        private readonly Dictionary<string, (int Min, int Max)> _overrideRanges = new();
+        private readonly string _defaultUnit = "C";
+
+        /// <summary>
+        /// Resolves temperature bounds for a cargo classification.
+        /// </summary>
+        [HttpPost("temperature-range")]
+        [Authorize(Roles = "Ops,Admin")]
+        public static (int MinTemp, int MaxTemp) ResolveCargoTemperatureRange(string cargoCode, bool isFrozen)
+        {
+            var normalized = cargoCode?.Trim().ToUpperInvariant() ?? "GEN";
+            if (isFrozen)
+            {
+                return (-25, -18);
+            }
+            return normalized == "PHARMA" ? (2, 8) : (15, 25);
+        }
+
+        [HttpGet("validate/{shipmentId:guid}")]
+        public async Task<(bool IsValid, string Reason)> ValidateShipmentAsync(Guid shipmentId, CancellationToken ct)
+        {
+            await Task.Delay(10, ct);
+            if (shipmentId == Guid.Empty)
+            {
+                return (false, "Invalid shipment identifier");
+            }
+            return (true, "OK");
+        }
+
+        private (int Min, int Max) ComputeInternalFallback(string code)
+        {
+            var hash = code.Length * 3;
+            var low = Math.Max(-10, hash - 20);
+            var high = low + 10;
+            return (low, high);
+        }
+
+        internal void ResetInternalCache()
+        {
+            _overrideRanges.Clear();
+            Console.WriteLine("Cache cleared");
+            Console.WriteLine("Metrics flushed");
+            Console.WriteLine("Done");
+        }
+    }
+}
+`;
+    fs.writeFileSync(modernCsPath, modernCsContent, "utf8");
+
+    const modernCsSkel = await extractSkeleton(modernCsPath);
+    assert.ok(
+      modernCsSkel.includes("(int MinTemp, int MaxTemp) ResolveCargoTemperatureRange"),
+      "C# AST skeleton must preserve named tuple return signature"
+    );
+    assert.ok(
+      modernCsSkel.includes("Task<(bool IsValid, string Reason)> ValidateShipmentAsync"),
+      "C# AST skeleton must preserve nested generic tuple return type"
+    );
+    assert.ok(
+      modernCsSkel.includes('[HttpPost("temperature-range")]'),
+      "C# AST skeleton must preserve C# attributes"
+    );
+    assert.ok(
+      modernCsSkel.includes("CargoRangeDto"),
+      "C# AST skeleton must preserve C# record declaration"
+    );
+    assert.ok(/\[L\d+-L\d+\]/.test(modernCsSkel), "C# AST skeleton must include line ranges");
+
+    const tupleSymbol = await extractSymbol(modernCsPath, "ResolveCargoTemperatureRange");
+    assert.ok(tupleSymbol.includes('[HttpPost("temperature-range")]'), "extractSymbol must include attribute above C# tuple method");
+    assert.ok(tupleSymbol.includes("public static (int MinTemp, int MaxTemp) ResolveCargoTemperatureRange"), "extractSymbol must include full tuple return signature");
+    assert.ok(!tupleSymbol.includes("ValidateShipmentAsync"), "extractSymbol must not leak sibling methods");
+
+    // Test progressive degradation via max_tokens
+    const level1CsSkel = await extractSkeleton(modernCsPath, { detailLevel: 1 });
+    assert.ok(!level1CsSkel.includes("Resolves temperature bounds"), "Level 1 must strip XML doc comments");
+    assert.ok(level1CsSkel.includes("ComputeInternalFallback"), "Level 1 must still retain private members");
+
+    const level2CsSkel = await extractSkeleton(modernCsPath, { detailLevel: 2 });
+    assert.ok(!level2CsSkel.includes("ComputeInternalFallback"), "Level 2 must hide private methods");
+    assert.ok(!level2CsSkel.includes("ResetInternalCache"), "Level 2 must hide internal methods");
+    assert.ok(!level2CsSkel.includes("_overrideRanges"), "Level 2 must hide private fields");
+    assert.ok(level2CsSkel.includes("ResolveCargoTemperatureRange"), "Level 2 must retain public methods");
+
+    const tightBudgetCs = await extractSkeleton(modernCsPath, { maxTokens: 120 });
+    assert.ok(
+      estimateTokens(tightBudgetCs) <= 120,
+      `Expected maxTokens=120 skeleton to fit <= 120 tokens, got ${estimateTokens(tightBudgetCs)}`
+    );
+    assert.ok(tightBudgetCs.includes("ResolveCargoTemperatureRange"), "Tight budget skeleton must keep compact public signatures");
+
+    // TS, Go, Python, and unsupported extension (.java) fallback checks
+    const modernTsPath = path.join(tempDir, "TelemetryService.ts");
+    const modernTsContent = `/**
+ * Injectable telemetry aggregator.
+ */
+@Injectable()
+export class TelemetryService {
+  private readonly buffer: string[] = [];
+
+  public async flushBatch(items: Map<string, Promise<[boolean, string]>>): Promise<number> {
+    let count = 0;
+    for (const [key] of items) {
+      this.buffer.push(key);
+      count++;
+    }
+    return count;
+  }
+
+  private normalizeKey(raw: string): string {
+    const trimmed = raw.trim();
+    const upper = trimmed.toUpperCase();
+    return upper;
+  }
+}
+
+export const resolveCargoAsync = async (
+  code: string,
+  opts: { frozen: boolean },
+): Promise<[number, number]> => {
+  const base = opts.frozen ? -20 : 15;
+  const max = base + 8;
+  const adjusted = code.length > 3 ? base : base - 2;
+  return [adjusted, max];
+};
+`;
+    fs.writeFileSync(modernTsPath, modernTsContent, "utf8");
+    const tsSkel = await extractSkeleton(modernTsPath);
+    assert.ok(tsSkel.includes("@Injectable()"), "TS skeleton must preserve @Injectable decorator");
+    assert.ok(tsSkel.includes("export const resolveCargoAsync"), "TS skeleton must preserve exported arrow function");
+    assert.ok(tsSkel.includes("lines hidden"), "TS skeleton must collapse >3-line bodies");
+    const tsArrowSym = await extractSymbol(modernTsPath, "resolveCargoAsync");
+    assert.ok(tsArrowSym.includes("export const resolveCargoAsync"), "extractSymbol must locate exported arrow function");
+
+    const goPath = path.join(tempDir, "cargo_store.go");
+    const goContent = `package cargo
+
+type CargoStore struct {
+    region string
+}
+
+func (s *CargoStore) GetRange(code string) (int, int, error) {
+    if code == "" {
+        return 0, 0, nil
+    }
+    if code == "FROZEN" {
+        return -25, -18, nil
+    }
+    return 15, 25, nil
+}
+
+func computeInternal(v int) int {
+    a := v + 1
+    b := a * 2
+    c := b - 3
+    return c
+}
+`;
+    fs.writeFileSync(goPath, goContent, "utf8");
+    const goSkel = await extractSkeleton(goPath);
+    assert.ok(goSkel.includes("CargoStore") && goSkel.includes("GetRange"), "Go skeleton must detect struct and receiver method");
+    const goSym = await extractSymbol(goPath, "CargoStore.GetRange");
+    assert.ok(goSym.includes("func (s *CargoStore) GetRange"), "Go extractSymbol must support Receiver.Method lookup");
+
+    const pyPath = path.join(tempDir, "cargo_rules.py");
+    const pyContent = `from dataclasses import dataclass
+
+@dataclass
+class CargoRule:
+    code: str
+
+    async def resolve_range(self, frozen: bool) -> tuple[int, int]:
+        """Resolve min/max range."""
+        if frozen:
+            low = -25
+            high = -18
+            return (low, high)
+        return (15, 25)
+
+    def _internal_helper(self, val: int) -> int:
+        x = val + 1
+        y = x * 2
+        z = y + 3
+        return z
+`;
+    fs.writeFileSync(pyPath, pyContent, "utf8");
+    const pySkel = await extractSkeleton(pyPath);
+    assert.ok(pySkel.includes("@dataclass") && pySkel.includes("resolve_range"), "Python AST skeleton must detect @dataclass and async def");
+    const pySym = await extractSymbol(pyPath, "resolve_range");
+    assert.ok(pySym.includes("async def resolve_range"), "Python extractSymbol must extract async def");
+
+    const javaFallbackPath = path.join(tempDir, "LegacyOrder.java");
+    const javaContent = `public class LegacyOrder {
+    public String getStatus(String id) {
+        if (id == null) {
+            return "UNKNOWN";
+        }
+        String clean = id.trim();
+        return clean.isEmpty() ? "EMPTY" : "OK";
+    }
+}
+`;
+    fs.writeFileSync(javaFallbackPath, javaContent, "utf8");
+    const javaSkel = await extractSkeleton(javaFallbackPath);
+    assert.ok(javaSkel.includes("LegacyOrder") && javaSkel.includes("getStatus"), "Unsupported .java must fall back cleanly to legacy parser");
+
+    // 12. Semantic Delta Diff ([UPDATED - SEMANTIC DIFF]) + Telemetry + LRU eviction
+    console.log("[12/13] Testing [UPDATED - SEMANTIC DIFF] on small edits, telemetry tracking & LRU...");
+    const home12 = path.join(tempDir, ".home-semantic-diff");
+    process.env.TOKEN_DIET_HOME = home12;
+
+    const firstDiffRead = await readCodeWithDiet({
+      toolName: "diet_read_skeleton",
+      filePath: modernCsPath,
+      symbolOrMode: "skeleton",
+      extractor: (p) => extractSkeleton(p),
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(firstDiffRead.isCacheHit, false);
+    assert.equal(firstDiffRead.isDiff, false);
+
+    // Edit 2 lines inside ResolveCargoTemperatureRange (in-place body edit!)
+    const editedModernCs = modernCsContent.replace(
+      "return normalized == \"PHARMA\" ? (2, 8) : (15, 25);",
+      "if (normalized == \"PHARMA\") return (2, 8);\n            return normalized == \"CHILLED\" ? (0, 4) : (15, 25);"
+    );
+    fs.writeFileSync(modernCsPath, editedModernCs, "utf8");
+
+    const secondDiffRead = await readCodeWithDiet({
+      toolName: "diet_read_skeleton",
+      filePath: modernCsPath,
+      symbolOrMode: "skeleton",
+      extractor: (p) => extractSkeleton(p),
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(secondDiffRead.isCacheHit, false, "Edited file must not be treated as unchanged cache hit");
+    assert.equal(secondDiffRead.isDiff, true, "Small edit (<35%) must trigger semantic diff");
+    assert.ok(
+      secondDiffRead.output.includes("[UPDATED - SEMANTIC DIFF]"),
+      `Expected [UPDATED - SEMANTIC DIFF] header, got:\n${secondDiffRead.output}`
+    );
+    assert.ok(
+      /@@ -\d+,\d+ \+\d+,\d+ @@/.test(secondDiffRead.output),
+      "Semantic diff must include unified @@ -a,b +c,d @@ hunk"
+    );
+    assert.ok(
+      secondDiffRead.output.includes("ResolveCargoTemperatureRange"),
+      "Semantic diff must report affected AST symbol name"
+    );
+    assert.ok(secondDiffRead.savedTokens > 0, "Semantic diff must achieve positive token savings");
+
+    const diffReport = getReport(tempDir);
+    assert.ok((diffReport.global.byTool.diet_read_skeleton?.semanticDiffs ?? 0) >= 1, "Telemetry must track semanticDiffs");
+    assert.equal(
+      diffReport.global.savedTokens,
+      diffReport.global.rawTokens - diffReport.global.sentTokens,
+      "Telemetry savedTokens must remain exact after semantic diff"
+    );
+
+    // Large edit (> 50%) must return full skeleton instead of semantic diff
+    const heavilyEditedCs = Array.from(
+      { length: 30 },
+      (_, idx) => `    public void DynamicMethod${idx}() {\n        var a = ${idx};\n        var b = a + 1;\n        var c = b + 2;\n        Console.WriteLine(c);\n    }`
+    ).join("\n");
+    fs.writeFileSync(modernCsPath, `namespace Logistics.Cargo {\npublic class CargoController {\n${heavilyEditedCs}\n}\n}\n`, "utf8");
+
+    const largeEditRead = await readCodeWithDiet({
+      toolName: "diet_read_skeleton",
+      filePath: modernCsPath,
+      symbolOrMode: "skeleton",
+      extractor: (p) => extractSkeleton(p),
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(largeEditRead.isDiff, false, "Large rewrite (>35%) must return full skeleton instead of diff");
+    assert.ok(!largeEditRead.output.includes("[UPDATED - SEMANTIC DIFF]"));
+
+    // Restore clean modernCsContent and verify LRU cap in session-cache.json
+    fs.writeFileSync(modernCsPath, modernCsContent, "utf8");
+    for (let idx = 0; idx < MAX_CACHE_ENTRIES + 15; idx++) {
+      checkAndUpdateCache(path.join(tempDir, `lru-${idx}.ts`), "skeleton", `export const v${idx} = ${idx};`);
+    }
+    const lruStore = JSON.parse(fs.readFileSync(path.join(home12, "session-cache.json"), "utf8")) as Record<string, unknown>;
+    assert.ok(
+      Object.keys(lruStore).length <= MAX_CACHE_ENTRIES,
+      `LRU cache must cap entries at <= ${MAX_CACHE_ENTRIES}, got ${Object.keys(lruStore).length}`
+    );
+
+    // 13. diet_batch_skeleton respecting max_tokens + updated agentRules template
+    console.log("[13/13] Testing readBatchSkeletonsWithDiet (max_tokens budget) & agentRules...");
+    const home13 = path.join(tempDir, ".home-batch");
+    process.env.TOKEN_DIET_HOME = home13;
+
+    const batchPaths = [modernCsPath, modernTsPath, goPath, pyPath];
+    const batchRes1 = await readBatchSkeletonsWithDiet({
+      paths: batchPaths,
+      maxTokens: 420,
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(batchRes1.fileCount, 4);
+    assert.ok(
+      estimateTokens(batchRes1.output) <= 420,
+      `Batch skeleton must respect max_tokens=420, got ${estimateTokens(batchRes1.output)}`
+    );
+    assert.ok(batchRes1.output.includes("CargoController.cs"), "Batch output must include CargoController.cs");
+    assert.ok(batchRes1.output.includes("TelemetryService.ts"), "Batch output must include TelemetryService.ts");
+    assert.ok(batchRes1.savedTokens > 0, "Batch skeleton must save tokens compared to raw multi-file read");
+
+    const batchReport = getReport(tempDir);
+    assert.ok(batchReport.global.byTool.diet_batch_skeleton, "Telemetry must record diet_batch_skeleton bucket");
+    assert.equal(
+      batchReport.global.byTool.diet_batch_skeleton.savedTokens,
+      batchReport.global.byTool.diet_batch_skeleton.rawTokens - batchReport.global.byTool.diet_batch_skeleton.sentTokens
+    );
+
+    const batchRes2 = await readBatchSkeletonsWithDiet({
+      paths: batchPaths,
+      maxTokens: 420,
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(batchRes2.cacheHits, 4, "Second unchanged batch call must hit cache for all 4 files");
+    assert.ok(batchRes2.output.includes("[CACHE HIT - UNCHANGED]"));
+
+    for (const target of ["antigravity", "cursor", "claude"] as const) {
+      const rules = generateAgentRules(target);
+      assert.ok(rules.includes("diet_batch_skeleton"), `${target} rules must instruct using diet_batch_skeleton`);
+      assert.ok(rules.includes("[UPDATED - SEMANTIC DIFF]"), `${target} rules must mention [UPDATED - SEMANTIC DIFF]`);
+    }
+
+    console.log(`[PASS] All 13 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
   } finally {
     if (prevTokenDietHome === undefined) {
       delete process.env.TOKEN_DIET_HOME;
