@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { extractSkeleton, extractSymbol } from "./src/core/astPruner.js";
+import { runBatchExec } from "./src/core/batchExec.js";
 import { readMemory, upsertMemory } from "./src/core/memoryManager.js";
 import { normalizeProjectPath, resolveProjectRoot } from "./src/core/projectRoot.js";
 import {
@@ -23,6 +24,7 @@ import {
   recordMetric,
 } from "./src/core/telemetry.js";
 import { MAX_SMART_EXEC_RAW_TOKENS, smartExec } from "./src/core/terminalFilter.js";
+import { buildWorkspaceMap, compileGitignore } from "./src/core/workspaceMap.js";
 import { generateAgentRules } from "./src/templates/agentRules.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1494,15 +1496,204 @@ class CargoRule:
       );
     }
 
-    console.log(`[PASS] All 14 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
+    // 15. diet_workspace_map: noise/gitignore/secret filters, maxTokens, mtime cache & telemetry
+    console.log("[15/17] Testing diet_workspace_map filters, maxTokens, mtime cache & telemetry...");
+    const home15 = path.join(tempDir, ".home-wsmap");
+    process.env.TOKEN_DIET_HOME = home15;
+
+    const wsFixture = path.join(tempDir, "ws-fixture");
+    fs.mkdirSync(path.join(wsFixture, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(wsFixture, "node_modules", "pkg"), { recursive: true });
+    fs.mkdirSync(path.join(wsFixture, "bin", "Debug"), { recursive: true });
+    fs.mkdirSync(path.join(wsFixture, "obj"), { recursive: true });
+    fs.mkdirSync(path.join(wsFixture, "generated"), { recursive: true });
+    fs.mkdirSync(path.join(wsFixture, "src", "dense"), { recursive: true });
+
+    fs.writeFileSync(path.join(wsFixture, ".gitignore"), "generated/\n*.log\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, ".env"), "SECRET_KEY=super_secret_123\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "debug.log"), "noisy log\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "node_modules", "pkg", "index.js"), "module.exports = 1;\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "bin", "Debug", "app.dll"), "bin\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "obj", "x.json"), "{}\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "generated", "out.ts"), "export const x = 1;\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "src", "app.ts"), "export const app = 1;\nexport const two = 2;\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "src", "util.ts"), "export const util = true;\n", "utf8");
+    fs.writeFileSync(path.join(wsFixture, "src", "types.ts"), "export type Id = string;\n", "utf8");
+    for (let i = 0; i < 200; i++) {
+      fs.writeFileSync(path.join(wsFixture, "src", "dense", `item${i}.ts`), `export const v${i} = ${i};\n`, "utf8");
+    }
+
+    const mapRes1 = buildWorkspaceMap({
+      rootPath: wsFixture,
+      maxTokens: 400,
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(mapRes1.isCacheHit, false, "First workspace map scan must not be a cache hit");
+    assert.ok(
+      estimateTokens(mapRes1.output) <= 400,
+      `Workspace map must respect maxTokens=400, got ${estimateTokens(mapRes1.output)}`
+    );
+    for (const forbidden of ["node_modules", "bin/", "obj/", "generated", "debug.log", ".env"]) {
+      assert.ok(!mapRes1.output.includes(forbidden), `Workspace map must exclude '${forbidden}'`);
+    }
+    assert.ok(mapRes1.output.includes("src/"), "Workspace map must include src/");
+    assert.ok(/\+\d+ files/.test(mapRes1.output), "Workspace map must summarize dense folders with +N files");
+
+    const mapRes2 = buildWorkspaceMap({
+      rootPath: wsFixture,
+      maxTokens: 400,
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(mapRes2.isCacheHit, true, "Second unchanged workspace map call must hit mtime cache");
+    assert.ok(mapRes2.output.includes("[WORKSPACE MAP - CACHE HIT]"), "Cache hit must include cache-hit header");
+
+    // Invalidate by creating a new file and bumping directory mtime
+    const srcDir = path.join(wsFixture, "src");
+    fs.writeFileSync(path.join(srcDir, "newFile.ts"), "export const added = 1;\n", "utf8");
+    const future = new Date(Date.now() + 2500);
+    fs.utimesSync(srcDir, future, future);
+
+    const mapRes3 = buildWorkspaceMap({
+      rootPath: wsFixture,
+      maxTokens: 400,
+      enforceCwdOnRelative: false,
+    });
+    assert.equal(mapRes3.isCacheHit, false, "Directory mtime change must invalidate workspace map cache");
+
+    const wsReport = getReport(wsFixture);
+    assert.ok(wsReport.global.byTool.diet_workspace_map, "Telemetry must record diet_workspace_map bucket");
+    assert.ok(
+      wsReport.global.byTool.diet_workspace_map.rawTokens >
+        wsReport.global.byTool.diet_workspace_map.sentTokens,
+      "Workspace map telemetry must record positive token savings vs unfiltered listing"
+    );
+
+    const giMatcher = compileGitignore("dist/\n*.log\n/root-only.txt\n");
+    assert.equal(giMatcher("dist", true), true);
+    assert.equal(giMatcher("a/b.log", false), true);
+    assert.equal(giMatcher("root-only.txt", false), true);
+    assert.equal(giMatcher("nested/root-only.txt", false), false);
+    assert.throws(
+      () => buildWorkspaceMap({ rootPath: "../../.." }),
+      /outside working directory|blocked/i,
+      "Relative traversal outside working directory must be blocked"
+    );
+
+    // 16. diet_batch_exec: parallel execution, guardrail blocking & 4000 raw cap
+    console.log("[16/17] Testing diet_batch_exec parallel runner, injection guardrails & cap...");
+    const home16 = path.join(tempDir, ".home-batchexec");
+    process.env.TOKEN_DIET_HOME = home16;
+
+    const batchExecRes = await runBatchExec(
+      [
+        { id: "a", command: "node -e \"setTimeout(()=>console.log('done-a'), 1000)\"" },
+        { id: "b", command: "node -e \"setTimeout(()=>console.log('done-b'), 1000)\"" },
+        { id: "c", command: "node -e \"setTimeout(()=>console.log('done-c'), 1000)\"" },
+        { id: "danger", command: "echo hi && del /q *" },
+      ],
+      {
+        maxConcurrency: 4,
+        defaultCwd: tempDir,
+        enforceCwdOnRelative: false,
+      }
+    );
+    assert.ok(
+      batchExecRes.wallMs < 2500,
+      `3x 1000ms commands in parallel must finish under 2500ms, took ${batchExecRes.wallMs}ms`
+    );
+    assert.equal(batchExecRes.items[0].exitCode, 0);
+    assert.equal(batchExecRes.items[1].exitCode, 0);
+    assert.equal(batchExecRes.items[2].exitCode, 0);
+    assert.equal(batchExecRes.items[3].blocked, true, "Dangerous command inside batch must be blocked");
+    assert.equal(batchExecRes.items[3].exitCode, 1);
+    assert.ok(batchExecRes.output.includes("[BATCH] 4 commands"));
+    assert.ok(batchExecRes.output.includes("[a] exit=0"));
+    assert.ok(batchExecRes.output.includes("[danger] exit=1 | blocked"));
+
+    const batchBigRes = await runBatchExec(
+      [{ id: "pt", command: `node "${dotnetPtScript}"` }],
+      { defaultCwd: tempDir, enforceCwdOnRelative: false }
+    );
+    assert.equal(batchBigRes.items[0].rawTokens, MAX_SMART_EXEC_RAW_TOKENS);
+    assert.ok(batchBigRes.output.includes("Aprovado: 22"));
+
+    const batchExecReport = getReport(tempDir);
+    assert.ok(batchExecReport.global.byTool.diet_batch_exec, "Telemetry must record diet_batch_exec bucket");
+
+    // 17. Anti-zombie cleanup (orphan child holding stdout) + timeout + updated agentRules
+    console.log("[17/17] Testing smartExec anti-zombie process tree cleanup, timeout & agentRules...");
+    const zombiePidFile = path.join(tempDir, "zombie.pid");
+    const zombieParentScript = path.join(tempDir, "zombie-parent.mjs");
+    fs.writeFileSync(
+      zombieParentScript,
+      [
+        "import { spawn } from 'node:child_process';",
+        "import fs from 'node:fs';",
+        "import os from 'node:os';",
+        `const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { cwd: os.tmpdir(), detached: true, stdio: ['ignore', 1, 2] });`,
+        "child.unref();",
+        `fs.writeFileSync(${JSON.stringify(zombiePidFile)}, String(child.pid), 'utf8');`,
+        "console.log('parent exiting cleanly');",
+        "process.exit(0);",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const zombieT0 = Date.now();
+    const zombieRes = await smartExec(`node "${zombieParentScript}"`, tempDir, {
+      timeoutMs: 20_000,
+    });
+    const zombieElapsed = Date.now() - zombieT0;
+    const orphanPid = Number(fs.readFileSync(zombiePidFile, "utf8").trim());
+    try {
+      assert.ok(
+        zombieElapsed < 5000,
+        `Anti-zombie smartExec must return well before 30s orphan sleep, took ${zombieElapsed}ms`
+      );
+      assert.equal(zombieRes.exitCode, 0);
+      assert.equal(zombieRes.orphansKilled, true, "Must detect and handle orphan holding stdout");
+      assert.ok(zombieRes.output.includes("[anti-zombie]"), "Output must note anti-zombie cleanup");
+
+      if (process.platform !== "win32" && Number.isFinite(orphanPid) && orphanPid > 0) {
+        await new Promise((r) => setTimeout(r, 300));
+        assert.throws(
+          () => process.kill(orphanPid, 0),
+          "On POSIX, process group SIGKILL must terminate orphan child"
+        );
+      }
+    } finally {
+      if (Number.isFinite(orphanPid) && orphanPid > 0) {
+        try {
+          process.kill(orphanPid, "SIGKILL");
+        } catch {
+          // Already terminated
+        }
+      }
+    }
+
+    const timeoutRes = await smartExec('node -e "setTimeout(()=>{},60000)"', os.tmpdir(), {
+      timeoutMs: 1500,
+    });
+    assert.ok(timeoutRes.durationMs < 6000, `Timeout test took too long: ${timeoutRes.durationMs}ms`);
+    assert.equal(timeoutRes.exitCode, 124);
+    assert.equal(timeoutRes.timedOut, true);
+    assert.ok(timeoutRes.output.includes("TIMEOUT"));
+
+    for (const target of ["antigravity", "cursor", "claude"] as const) {
+      const rules = generateAgentRules(target);
+      assert.ok(rules.includes("diet_workspace_map"), `${target} rules must mention diet_workspace_map`);
+      assert.ok(rules.includes("diet_batch_exec"), `${target} rules must mention diet_batch_exec`);
+    }
+
+    console.log(`[PASS] All 17 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
   } finally {
     if (prevTokenDietHome === undefined) {
       delete process.env.TOKEN_DIET_HOME;
     } else {
       process.env.TOKEN_DIET_HOME = prevTokenDietHome;
     }
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    fs.rmSync(noGitTempDir, { recursive: true, force: true });
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+    fs.rmSync(noGitTempDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
     console.log(`[test-runner] Cleaned up temp dir: ${tempDir}`);
   }
 }
