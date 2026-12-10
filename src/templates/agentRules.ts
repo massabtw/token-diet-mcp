@@ -55,9 +55,10 @@ export function generateAgentRules(target: AgentRulesTarget): string {
 
 Este projeto utiliza o servidor MCP **token-diet** (\`.vscode/mcp.json\`). Você DEVE seguir rigorosamente as 6 regras abaixo em TODAS as tarefas para reduzir entre 60% e 90% do consumo de tokens de entrada e evitar poluição da janela de contexto:
 
-### REGRA 1 — Memória Persistente do Projeto (Início Obrigatório)
+### REGRA 1 — Memória Persistente do Projeto e Mapa do Workspace (Início Obrigatório)
 - **REGRA 1:** Sempre inicie qualquer tarefa chamando a tool MCP \`diet_project_memory\` com \`action="read"\` antes de listar pastas ou buscar arquivos.
 - Passe o caminho raiz absoluto do projeto em \`projectRoot\`. Isso carrega a stack, arquivos-chave e decisões arquiteturais em menos de 150 tokens, evitando scans exploratórios caros.
+- **Projeto novo/desconhecido:** Logo após \`diet_project_memory\`, chame **\`diet_workspace_map\`** (padrão \`maxDepth=4\`, \`maxTokens=1500\`) para obter a árvore compacta do repositório (já filtrando \`node_modules\`, \`bin\`, \`obj\`, \`dist\`, \`.gitignore\` e segredos), em vez de listar pastas recursivamente (\`ls -R\`, \`tree\`, \`Get-ChildItem -Recurse\`).
 
 ### REGRA 2 — Leitura Cirúrgica por AST e Batch Skeleton (Proibida Leitura Integral)
 - **REGRA 2:** É estritamente proibido ler arquivos de código inteiros (>80 linhas) diretamente.
@@ -69,8 +70,9 @@ Este projeto utiliza o servidor MCP **token-diet** (\`.vscode/mcp.json\`). Você
 - **REGRA 3:** Nunca releia um arquivo que já foi lido na mesma sessão.
 - As tools \`diet_read_skeleton\`, \`diet_batch_skeleton\` e \`diet_read_symbol\` mantêm cache persistente por hash SHA-256 e retornam \`[CACHE HIT - UNCHANGED]\` ou diffs unificados \`[UPDATED - SEMANTIC DIFF]\` (mostrando apenas o bloco alterado e o símbolo afetado) quando o arquivo muda pouco. Confie no conteúdo já carregado e use \`forceRefresh: true\` apenas quando estritamente necessário.
 
-### REGRA 4 — Filtragem Inteligente de Terminal, Builds e Testes
-- **REGRA 4:** Para executar builds, testes ou linters (\`dotnet build\`, \`npm run build\`, \`npx tsc\`, \`pytest\`), use obrigatoriamente a tool \`diet_smart_exec\` para filtrar logs verbosos.
+### REGRA 4 — Filtragem Inteligente de Terminal, Builds, Testes e Batch Exec
+- **REGRA 4:** Para executar builds, testes ou linters (\`dotnet build\`, \`npm run build\`, \`npx tsc\`, \`pytest\`), use obrigatoriamente a tool \`diet_smart_exec\` para filtrar logs verbosos (com proteção anti-zumbi contra processos órfãos e \`timeoutMs\` configurável).
+- **Múltiplos comandos independentes:** Ao rodar várias inspeções ou checagens independentes (ex.: \`git status\`, \`git log -n 5\`, \`npx tsc --noEmit\`, \`npm test\`), prefira **\`diet_batch_exec\`** em uma única chamada (\`commands[]\`, \`maxConcurrency\` padrão \`4\`) em vez de várias chamadas sequenciais, reduzindo turnos.
 - Em execuções bem-sucedidas (Exit 0), o log verboso é suprimido automaticamente; em falhas (Exit != 0), apenas erros reais e até 5 linhas de stack trace são enviados ao modelo.
 
 ### REGRA 5 — Compressão Semântica de Dados e Documentos
