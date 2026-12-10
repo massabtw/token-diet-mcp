@@ -12,6 +12,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { extractSkeleton, extractSymbol } from "./core/astPruner.js";
+import {
+  DEFAULT_BATCH_CONCURRENCY,
+  MAX_BATCH_COMMANDS,
+  MAX_BATCH_CONCURRENCY,
+  runBatchExec,
+} from "./core/batchExec.js";
 import { readMemory, upsertMemory } from "./core/memoryManager.js";
 import { resolveProjectRoot } from "./core/projectRoot.js";
 import {
@@ -30,6 +36,14 @@ import {
   type MetricBucket,
 } from "./core/telemetry.js";
 import { smartExec } from "./core/terminalFilter.js";
+import {
+  buildWorkspaceMap,
+  DEFAULT_MAP_MAX_DEPTH,
+  DEFAULT_MAP_MAX_TOKENS,
+  MAX_MAP_DEPTH,
+  MAX_MAP_TOKENS,
+  MIN_MAP_TOKENS,
+} from "./core/workspaceMap.js";
 
 const CONFIG_BASELINE_FILES = [
   "package.json",
@@ -89,6 +103,57 @@ const SmartExecArgsSchema = z
   })
   .strict();
 
+const WorkspaceMapArgsSchema = z
+  .object({
+    rootPath: z.string().trim().min(1).optional(),
+    maxDepth: z.number().int().min(1).max(MAX_MAP_DEPTH).optional(),
+    maxTokens: z.number().int().min(MIN_MAP_TOKENS).max(MAX_MAP_TOKENS).optional(),
+    forceRefresh: z.boolean().optional(),
+  })
+  .strict();
+
+const BatchExecItemSchema = z
+  .object({
+    id: z
+      .string()
+      .trim()
+      .min(1)
+      .max(40)
+      .regex(/^[\w.-]+$/, "id must contain only letters, digits, _, ., or -")
+      .optional(),
+    command: nonEmptyString("command"),
+    cwd: z.string().trim().min(1).optional(),
+    timeoutMs: z.number().int().min(1000).max(600_000).optional(),
+  })
+  .strict();
+
+const BatchExecArgsSchema = z
+  .object({
+    commands: z
+      .array(BatchExecItemSchema)
+      .min(1, "commands must contain at least 1 command")
+      .max(MAX_BATCH_COMMANDS, `commands supports at most ${MAX_BATCH_COMMANDS} items per batch`),
+    maxConcurrency: z.number().int().min(1).max(MAX_BATCH_CONCURRENCY).optional(),
+    cwd: z.string().trim().min(1).optional(),
+  })
+  .strict()
+  .refine(
+    (data) => {
+      const seen = new Set<string>();
+      for (const item of data.commands) {
+        if (!item.id) {
+          continue;
+        }
+        if (seen.has(item.id)) {
+          return false;
+        }
+        seen.add(item.id);
+      }
+      return true;
+    },
+    { message: "commands[].id must be unique" },
+  );
+
 const CompressFileArgsSchema = z
   .object({
     filePath: nonEmptyString("filePath"),
@@ -134,6 +199,34 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["projectRoot", "action"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "diet_workspace_map",
+    description:
+      `Generate a compact project directory tree (default maxDepth=${DEFAULT_MAP_MAX_DEPTH}, maxTokens=${DEFAULT_MAP_MAX_TOKENS}) filtering noise directories, .gitignore rules, and secret files, with line/size annotations and mtime caching.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        rootPath: {
+          type: "string",
+          description: "Optional project root directory path (defaults to current working directory).",
+        },
+        maxDepth: {
+          type: "number",
+          description: `Maximum directory depth to scan (1-${MAX_MAP_DEPTH}, default ${DEFAULT_MAP_MAX_DEPTH}).`,
+        },
+        maxTokens: {
+          type: "number",
+          description: `Token budget ceiling (${MIN_MAP_TOKENS}-${MAX_MAP_TOKENS}, default ${DEFAULT_MAP_MAX_TOKENS}).`,
+        },
+        forceRefresh: {
+          type: "boolean",
+          description: "Bypass mtime cache and force a fresh directory scan.",
+        },
+      },
+      required: [],
       additionalProperties: false,
     },
   },
@@ -234,6 +327,55 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["command", "cwd"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "diet_batch_exec",
+    description:
+      `Execute up to ${MAX_BATCH_COMMANDS} independent shell commands in parallel (default maxConcurrency=${DEFAULT_BATCH_CONCURRENCY}) with security guardrails, anti-zombie process cleanup, smart terminal filtering, and consolidated compact output.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        commands: {
+          type: "array",
+          minItems: 1,
+          maxItems: MAX_BATCH_COMMANDS,
+          description: "List of commands to execute in parallel.",
+          items: {
+            type: "object",
+            properties: {
+              id: {
+                type: "string",
+                description: "Optional short identifier for the command result.",
+              },
+              command: {
+                type: "string",
+                description: "Shell command to execute.",
+              },
+              cwd: {
+                type: "string",
+                description: "Optional working directory override for this command.",
+              },
+              timeoutMs: {
+                type: "number",
+                description: "Optional timeout in milliseconds (1000-600000, default 120000).",
+              },
+            },
+            required: ["command"],
+            additionalProperties: false,
+          },
+        },
+        maxConcurrency: {
+          type: "number",
+          description: `Maximum parallel workers (1-${MAX_BATCH_CONCURRENCY}, default ${DEFAULT_BATCH_CONCURRENCY}).`,
+        },
+        cwd: {
+          type: "string",
+          description: "Optional default working directory for commands without an explicit cwd.",
+        },
+      },
+      required: ["commands"],
       additionalProperties: false,
     },
   },
@@ -531,6 +673,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
         const projectRoot = resolveProjectRoot(resolvedCwd);
         recordMetric(projectRoot, "diet_smart_exec", res.rawTokens, res.sentTokens, false);
         return textResult(res.output + formatFooter(res.rawTokens, res.sentTokens, false));
+      }
+
+      case "diet_batch_exec": {
+        const args = BatchExecArgsSchema.parse(safeArgs);
+        const res = await runBatchExec(args.commands, {
+          maxConcurrency: args.maxConcurrency,
+          defaultCwd: args.cwd,
+        });
+        return textResult(res.output);
+      }
+
+      case "diet_workspace_map": {
+        const args = WorkspaceMapArgsSchema.parse(safeArgs);
+        const res = buildWorkspaceMap({
+          rootPath: args.rootPath,
+          maxDepth: args.maxDepth,
+          maxTokens: args.maxTokens,
+          forceRefresh: args.forceRefresh ?? false,
+        });
+        return textResult(res.output);
       }
 
       case "diet_compress_file": {
