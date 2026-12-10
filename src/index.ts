@@ -85,6 +85,7 @@ const SmartExecArgsSchema = z
   .object({
     command: nonEmptyString("command"),
     cwd: nonEmptyString("cwd"),
+    timeoutMs: z.number().int().min(1000).max(600_000).optional(),
   })
   .strict();
 
@@ -226,6 +227,10 @@ const TOOLS: Tool[] = [
         cwd: {
           type: "string",
           description: "Working directory where the command should run.",
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Optional execution timeout in milliseconds (1000-600000, default 120000).",
         },
       },
       required: ["command", "cwd"],
@@ -520,7 +525,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
           enforceCwdOnRelative: true,
         });
         validateShellCommand(args.command);
-        const res = await smartExec(args.command, resolvedCwd);
+        const res = await smartExec(args.command, resolvedCwd, {
+          timeoutMs: args.timeoutMs,
+        });
         const projectRoot = resolveProjectRoot(resolvedCwd);
         recordMetric(projectRoot, "diet_smart_exec", res.rawTokens, res.sentTokens, false);
         return textResult(res.output + formatFooter(res.rawTokens, res.sentTokens, false));
