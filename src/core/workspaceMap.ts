@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isSensitiveSecretFile, validateTargetPath } from "./security.js";
-import { estimateTokens } from "./telemetry.js";
+import { atomicWriteFileSync, getTokenDietHome, withFileLockSync } from "./fileStore.js";
+import { normalizeProjectPath, resolveProjectRoot } from "./projectRoot.js";
+import { isSafePropertyKey, isSensitiveSecretFile, validateTargetPath } from "./security.js";
+import { estimateTokens, formatFooter, recordMetric } from "./telemetry.js";
 
 export const DEFAULT_MAP_MAX_DEPTH = 4;
 export const MAX_MAP_DEPTH = 12;
@@ -12,7 +14,9 @@ export const MAX_MAP_TOKENS = 20_000;
 const MAX_SCAN_ENTRIES = 20_000;
 const MAX_LINE_COUNT_FILES = 3_000;
 const MAX_LINE_COUNT_BYTES = 256 * 1024;
-const FOOTER_TOKEN_RESERVE = 40;
+const FOOTER_TOKEN_RESERVE = 50;
+const MAX_CACHE_ENTRIES = 20;
+const MAX_CACHED_DIR_MTIMES = 5_000;
 
 export const WORKSPACE_NOISE_DIRS = new Set([
   ".git",
@@ -77,6 +81,9 @@ export interface WorkspaceMapOptions {
   rootPath?: string;
   maxDepth?: number;
   maxTokens?: number;
+  forceRefresh?: boolean;
+  useCache?: boolean;
+  recordTelemetry?: boolean;
   enforceCwdOnRelative?: boolean;
 }
 
@@ -87,7 +94,24 @@ export interface WorkspaceMapResult {
   dirCount: number;
   truncated: boolean;
   degradeLevel: number;
+  isCacheHit: boolean;
+  rawTokens: number;
+  sentTokens: number;
 }
+
+interface WorkspaceMapCacheEntry {
+  body: string;
+  rawTokens: number;
+  dirMtimes: Record<string, number>;
+  gitignoreMtime: number | null;
+  fileCount: number;
+  dirCount: number;
+  truncated: boolean;
+  degradeLevel: number;
+  createdAt: number;
+}
+
+const memoryMapCache = new Map<string, WorkspaceMapCacheEntry>();
 
 interface FileEntry {
   name: string;
@@ -274,6 +298,7 @@ interface ScanState {
   fileCount: number;
   dirCount: number;
   lineCountBudget: { remaining: number };
+  dirMtimes: Record<string, number>;
   isIgnored: (relPosix: string, isDir: boolean) => boolean;
 }
 
@@ -290,6 +315,10 @@ function scanDir(
     mtimeMs = fs.statSync(absDir).mtimeMs;
   } catch {
     mtimeMs = 0;
+  }
+  const dirKey = relPosix || ".";
+  if (Object.keys(state.dirMtimes).length <= MAX_CACHED_DIR_MTIMES) {
+    state.dirMtimes[dirKey] = mtimeMs;
   }
 
   const node: DirNode = {
@@ -473,13 +502,159 @@ function renderWithinBudget(
   };
 }
 
+function getCacheFilePath(): string {
+  return path.join(getTokenDietHome(), "workspace-map-cache.json");
+}
+
+function loadDiskMapCache(): Record<string, WorkspaceMapCacheEntry> {
+  const cachePath = getCacheFilePath();
+  if (!fs.existsSync(cachePath)) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean: Record<string, WorkspaceMapCacheEntry> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!isSafePropertyKey(k) || !v || typeof v !== "object" || Array.isArray(v)) {
+        continue;
+      }
+      const entry = v as Partial<WorkspaceMapCacheEntry>;
+      if (
+        typeof entry.body === "string" &&
+        typeof entry.rawTokens === "number" &&
+        entry.dirMtimes &&
+        typeof entry.dirMtimes === "object"
+      ) {
+        clean[k] = entry as WorkspaceMapCacheEntry;
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveDiskMapCacheEntry(cacheKey: string, entry: WorkspaceMapCacheEntry): void {
+  if (!isSafePropertyKey(cacheKey)) {
+    return;
+  }
+  const cachePath = getCacheFilePath();
+  withFileLockSync(cachePath, () => {
+    const store = loadDiskMapCache();
+    delete store[cacheKey];
+    store[cacheKey] = entry;
+
+    const keys = Object.keys(store);
+    if (keys.length > MAX_CACHE_ENTRIES) {
+      keys.sort((a, b) => (store[a].createdAt ?? 0) - (store[b].createdAt ?? 0));
+      for (const oldest of keys.slice(0, keys.length - MAX_CACHE_ENTRIES)) {
+        delete store[oldest];
+      }
+    }
+
+    atomicWriteFileSync(cachePath, JSON.stringify(store));
+  });
+}
+
+function setMemoryCacheEntry(cacheKey: string, entry: WorkspaceMapCacheEntry): void {
+  memoryMapCache.delete(cacheKey);
+  memoryMapCache.set(cacheKey, entry);
+  while (memoryMapCache.size > MAX_CACHE_ENTRIES) {
+    const oldestKey = memoryMapCache.keys().next().value;
+    if (oldestKey === undefined) {
+      break;
+    }
+    memoryMapCache.delete(oldestKey);
+  }
+}
+
+function getGitignoreMtime(gitignorePath: string): number | null {
+  try {
+    if (fs.existsSync(gitignorePath) && !fs.lstatSync(gitignorePath).isSymbolicLink()) {
+      return fs.statSync(gitignorePath).mtimeMs;
+    }
+  } catch {
+    // Ignore stat errors
+  }
+  return null;
+}
+
+function isCacheEntryValid(
+  resolvedRoot: string,
+  gitignorePath: string,
+  entry: WorkspaceMapCacheEntry,
+): boolean {
+  if (getGitignoreMtime(gitignorePath) !== entry.gitignoreMtime) {
+    return false;
+  }
+
+  for (const [relDir, expectedMtime] of Object.entries(entry.dirMtimes)) {
+    const absDir = relDir === "." ? resolvedRoot : path.join(resolvedRoot, relDir);
+    try {
+      if (fs.statSync(absDir).mtimeMs !== expectedMtime) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Estimate raw token count of an unfiltered recursive directory listing at the same depth.
+ * Only sums path lengths; never exposes ignored or sensitive filenames.
+ */
+function estimateRawListingTokens(absRoot: string, maxDepth: number): number {
+  let chars = 0;
+  let count = 0;
+
+  const walk = (dir: string, relPrefix: string, depth: number) => {
+    if (count >= MAX_SCAN_ENTRIES) {
+      return;
+    }
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (count >= MAX_SCAN_ENTRIES) {
+        break;
+      }
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      chars += relPath.length + (entry.isDirectory() ? 2 : 1);
+      count += 1;
+
+      if (entry.isDirectory() && depth < maxDepth) {
+        walk(path.join(dir, entry.name), relPath, depth + 1);
+      }
+    }
+  };
+
+  walk(absRoot, "", 0);
+  return Math.ceil(chars / 4);
+}
+
 /**
  * Scan a workspace directory and build a compact, security-filtered project tree
- * within the specified depth and token budget.
+ * within the specified depth and token budget, with mtime caching and telemetry.
  */
 export function buildWorkspaceMap(options: WorkspaceMapOptions = {}): WorkspaceMapResult {
   const maxDepth = clampDepth(options.maxDepth);
   const maxTokens = clampMaxTokens(options.maxTokens);
+  const forceRefresh = options.forceRefresh ?? false;
+  const useCache = options.useCache ?? true;
+  const shouldRecordTelemetry = options.recordTelemetry ?? true;
   const enforceCwdOnRelative = options.enforceCwdOnRelative ?? true;
 
   const targetInput = options.rootPath?.trim() ? options.rootPath.trim() : process.cwd();
@@ -488,14 +663,49 @@ export function buildWorkspaceMap(options: WorkspaceMapOptions = {}): WorkspaceM
     enforceCwdOnRelative,
   });
 
-  let isIgnored: (relPosix: string, isDir: boolean) => boolean = () => false;
   const gitignorePath = path.join(resolvedRoot, ".gitignore");
-  try {
-    if (fs.existsSync(gitignorePath) && !fs.lstatSync(gitignorePath).isSymbolicLink()) {
-      isIgnored = compileGitignore(fs.readFileSync(gitignorePath, "utf8"));
+  const cacheKey = `${normalizeProjectPath(resolvedRoot)}|${maxDepth}|${maxTokens}`;
+  const projectRoot = resolveProjectRoot(resolvedRoot);
+
+  if (useCache && !forceRefresh) {
+    let cached = memoryMapCache.get(cacheKey);
+    if (!cached) {
+      const diskCache = loadDiskMapCache();
+      if (Object.hasOwn(diskCache, cacheKey)) {
+        cached = diskCache[cacheKey];
+        setMemoryCacheEntry(cacheKey, cached);
+      }
     }
-  } catch {
-    // Ignore unreadable .gitignore
+
+    if (cached && isCacheEntryValid(resolvedRoot, gitignorePath, cached)) {
+      const hitBody = `[WORKSPACE MAP - CACHE HIT]\n${cached.body}`;
+      const sentTokens = estimateTokens(hitBody);
+      const rawTokens = Math.max(cached.rawTokens, sentTokens);
+      if (shouldRecordTelemetry) {
+        recordMetric(projectRoot, "diet_workspace_map", rawTokens, sentTokens, true);
+      }
+      return {
+        output: hitBody + formatFooter(rawTokens, sentTokens, true),
+        root: resolvedRoot,
+        fileCount: cached.fileCount,
+        dirCount: cached.dirCount,
+        truncated: cached.truncated,
+        degradeLevel: cached.degradeLevel,
+        isCacheHit: true,
+        rawTokens,
+        sentTokens,
+      };
+    }
+  }
+
+  let isIgnored: (relPosix: string, isDir: boolean) => boolean = () => false;
+  const gitignoreMtime = getGitignoreMtime(gitignorePath);
+  if (gitignoreMtime !== null) {
+    try {
+      isIgnored = compileGitignore(fs.readFileSync(gitignorePath, "utf8"));
+    } catch {
+      // Ignore unreadable .gitignore
+    }
   }
 
   const state: ScanState = {
@@ -503,6 +713,7 @@ export function buildWorkspaceMap(options: WorkspaceMapOptions = {}): WorkspaceM
     fileCount: 0,
     dirCount: 0,
     lineCountBudget: { remaining: MAX_LINE_COUNT_FILES },
+    dirMtimes: {},
     isIgnored,
   };
 
@@ -518,12 +729,39 @@ export function buildWorkspaceMap(options: WorkspaceMapOptions = {}): WorkspaceM
     bodyBudget,
   );
 
+  const rawListingTokens = estimateRawListingTokens(resolvedRoot, maxDepth);
+  const sentTokens = estimateTokens(rendered.body);
+  const rawTokens = Math.max(rawListingTokens, sentTokens);
+
+  if (useCache && Object.keys(state.dirMtimes).length <= MAX_CACHED_DIR_MTIMES) {
+    const entry: WorkspaceMapCacheEntry = {
+      body: rendered.body,
+      rawTokens,
+      dirMtimes: state.dirMtimes,
+      gitignoreMtime,
+      fileCount: state.fileCount,
+      dirCount: state.dirCount,
+      truncated: rendered.truncated,
+      degradeLevel: rendered.degradeLevel,
+      createdAt: Date.now(),
+    };
+    setMemoryCacheEntry(cacheKey, entry);
+    saveDiskMapCacheEntry(cacheKey, entry);
+  }
+
+  if (shouldRecordTelemetry) {
+    recordMetric(projectRoot, "diet_workspace_map", rawTokens, sentTokens, false);
+  }
+
   return {
-    output: rendered.body,
+    output: rendered.body + formatFooter(rawTokens, sentTokens, false),
     root: resolvedRoot,
     fileCount: state.fileCount,
     dirCount: state.dirCount,
     truncated: rendered.truncated,
     degradeLevel: rendered.degradeLevel,
+    isCacheHit: false,
+    rawTokens,
+    sentTokens,
   };
 }
