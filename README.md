@@ -19,35 +19,49 @@ Em vez de enviar arquivos inteiros repetidamente, despejar logs quilométricos d
 
 ---
 
-## Tools MCP Disponíveis (7 ferramentas)
+## Tools MCP Disponíveis (9 ferramentas)
 
 1. **`diet_project_memory`**
    - **Parâmetros:** `projectRoot` (string), `action` (`"read" | "upsert"`), `stack?` (string), `keyFiles?` (`Record<string, string>`), `decision?` (string).
    - **Uso:** Carrega ou atualiza o mapa persistente `.agent-memory.json` do projeto em menos de 150 tokens (com detecção automática inicial de `package.json`, `*.csproj`, `*.sln`, `docker-compose.yml`, `tsconfig.json`, `pyproject.toml` e `requirements.txt`).
 
-2. **`diet_read_skeleton`**
+2. **`diet_workspace_map`**
+   - **Parâmetros:** `rootPath?` (string), `maxDepth?` (number, padrão `4`), `maxTokens?` (number, padrão `1500`), `forceRefresh?` (boolean).
+   - **Uso:** Gera uma árvore compacta do projeto filtrando automaticamente diretórios de ruído (`.git`, `node_modules`, `bin`, `obj`, `dist`, `build`, `.next`, `coverage`, `.vs`, `target`, `__pycache__`, `.venv`), regras básicas do `.gitignore` raiz e arquivos sensíveis (`.env`, chaves/credenciais). Anota linhas ou KB por arquivo, resume pastas densas (`... +N files`), respeita `maxTokens` com degradação progressiva e usa cache por `mtime` dos diretórios inspecionados com telemetria integrada.
+
+3. **`diet_read_skeleton`**
    - **Parâmetros:** `filePath` (string), `forceRefresh?` (boolean), `max_tokens?` (number).
    - **Uso:** Extrai skeleton por AST real (`web-tree-sitter` WASM) com assinaturas, atributos/decorators e intervalos `[Lstart-Lend]`. Quando `max_tokens` é informado, aplica degradação progressiva (remove comentários/XML docs → oculta `private`/`internal` → assinaturas públicas compactas). Integrado ao cache semântico SHA-256.
 
-3. **`diet_batch_skeleton`**
+4. **`diet_batch_skeleton`**
    - **Parâmetros:** `paths` (`string[]`), `max_tokens?` (number, padrão `3000`), `forceRefresh?` (boolean).
    - **Uso:** Retorna skeletons de múltiplos arquivos em uma única chamada (reduzindo turnos ao explorar múltiplas camadas de uma feature), respeitando o orçamento `max_tokens` via cache hit/diff semântico e degradação progressiva automática.
 
-4. **`diet_read_symbol`**
+5. **`diet_read_symbol`**
    - **Parâmetros:** `filePath` (string), `symbolName` (string), `forceRefresh?` (boolean).
    - **Uso:** Extrai com precisão apenas a classe, método, função ou componente solicitado, incluindo attributes/decorators, até 3 linhas de contexto acima e numeração real de linhas (`123: código`). Em leituras subsequentes sem alteração, retorna `[CACHE HIT - UNCHANGED]`.
 
-5. **`diet_smart_exec`**
-   - **Parâmetros:** `command` (string), `cwd` (string).
-   - **Uso:** Executa comandos de terminal (`dotnet build`, `npm run build`, `npx tsc`, `pytest`, etc.) filtrando saídas verbosas. Sucesso (Exit 0) retorna confirmação enxuta; falhas retornam exclusivamente mensagens de erro deduplicadas e stack trace resumido.
+6. **`diet_smart_exec`**
+   - **Parâmetros:** `command` (string), `cwd` (string), `timeoutMs?` (number, padrão `120000`).
+   - **Uso:** Executa comandos de terminal (`dotnet build`, `npm run build`, `npx tsc`, `pytest`, etc.) filtrando saídas verbosas com proteção anti-zumbi. Sucesso (Exit 0) retorna confirmação enxuta (preservando resumos de testes PT-BR/EN); falhas retornam exclusivamente mensagens de erro deduplicadas e stack trace resumido.
 
-6. **`diet_compress_file`**
+7. **`diet_batch_exec`**
+   - **Parâmetros:** `commands` (`Array<{ id?, command, cwd?, timeoutMs? }>`), `maxConcurrency?` (number, padrão `4`, máx `8`), `cwd?` (string).
+   - **Uso:** Executa até 20 comandos independentes em paralelo, aplicando em cada item os guardrails contra injeção de shell, proteção anti-zumbi, filtro inteligente de terminal e teto de `4000` raw tokens por comando, consolidando a saída em um único bloco compacto (`[id] exit=0 | ...`).
+
+8. **`diet_compress_file`**
    - **Parâmetros:** `filePath` (string), `queryFocus?` (string).
    - **Uso:** Comprime arquivos JSON extensos, dumps SQL ou documentações longas. Informe `queryFocus` para priorizar tabelas, endpoints ou seções específicas do arquivo.
 
-7. **`diet_token_report`**
+9. **`diet_token_report`**
    - **Parâmetros:** `projectRoot?` (string).
    - **Uso:** Exibe o relatório consolidado de economia de tokens (chamadas interceptadas, cache hits, tokens brutos vs. enviados, economia por ferramenta e por projeto).
+
+### Proteção Anti-Zumbi (`diet_smart_exec` e `diet_batch_exec`)
+
+- Quando o processo principal emite `exit`, o executor aguarda um *grace period* de `200ms` para drenar `stdout`/`stderr`. Se processos filhos em background continuarem segurando os streams abertos, o servidor encerra a árvore de processos (`process.kill(-pid, 'SIGKILL')` com `detached: true` em Linux/WSL, ou `taskkill /PID <pid> /T /F` no Windows), fecha os streams e retorna imediatamente sem travar o MCP.
+- O mesmo cleanup de árvore é aplicado ao atingir `timeoutMs` (retornando `exitCode=124` com `[TIMEOUT after Xms]`).
+- **Nota sobre Windows:** caso o shell raiz já tenha encerrado antes do timeout de grace, `taskkill /T` pode não alcançar filhos órfãos já desanexados; ainda assim, os streams são destruídos após `200ms` para garantir que o servidor MCP nunca trave.
 
 ---
 
@@ -153,4 +167,4 @@ npm run build
 npm test
 ```
 
-O script `test-runner.ts` cria uma pasta temporária isolada, gera fixtures realistas (`.cs`, `.tsx` e `.json` com 50 objetos), valida economia **>60%** no `extractSkeleton`, **>90%** em cache hits no `extractSymbol`, filtragem de terminal no `smartExec`, **>80%** de compressão no `compressFile`, limites do `.agent-memory.json` e economia combinada **>70%** exibindo o dashboard final de estatísticas.
+O script `test-runner.ts` executa **17 baterias end-to-end** em uma pasta temporária isolada, cobrindo AST (`web-tree-sitter` WASM), cache semântico SHA-256, `diet_workspace_map` (filtros, `maxTokens` e cache por `mtime`), `diet_batch_exec` paralelo, proteção anti-zumbi, compressão semântica, memória persistente e telemetria.
