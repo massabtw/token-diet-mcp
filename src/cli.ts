@@ -2,7 +2,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import { readMemory } from "./core/memoryManager.js";
 import { resolveProjectRoot } from "./core/projectRoot.js";
 import { validateTargetPath } from "./core/security.js";
@@ -12,7 +12,13 @@ import {
   getReport,
   type MetricBucket,
 } from "./core/telemetry.js";
-import { resolveDistIndexPath } from "./setup/installer.js";
+import { ALL_IDE_TARGETS, type IdeTarget } from "./setup/ideConfigs.js";
+import {
+  installMcp,
+  resolveDistIndexPath,
+  uninstallMcp,
+  type SetupResult,
+} from "./setup/installer.js";
 import { generateAgentRules } from "./templates/agentRules.js";
 import { openBrowser } from "./ui/openBrowser.js";
 import { startUiServer } from "./ui/server.js";
@@ -395,6 +401,111 @@ async function handleUi(options: { port?: string; open?: boolean }): Promise<voi
   });
 }
 
+function parseSetupTargets(rawTarget?: string): IdeTarget[] | "all" {
+  const value = (rawTarget ?? "all").trim().toLowerCase();
+  if (!value || value === "all") {
+    return "all";
+  }
+
+  const parts = value
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) {
+    return "all";
+  }
+  if (parts.includes("all")) {
+    return "all";
+  }
+
+  const validSet = new Set<string>(ALL_IDE_TARGETS);
+  const parsed: IdeTarget[] = [];
+  for (const part of parts) {
+    if (!validSet.has(part)) {
+      throw new Error(
+        `Invalid --target "${part}". Valid targets: ${ALL_IDE_TARGETS.join(", ")}, all.`,
+      );
+    }
+    if (!parsed.includes(part as IdeTarget)) {
+      parsed.push(part as IdeTarget);
+    }
+  }
+  return parsed;
+}
+
+function printSetupResults(
+  mode: "setup" | "uninstall",
+  results: SetupResult[],
+  dryRun: boolean,
+): void {
+  const termWidth = getTerminalColumns();
+  const title =
+    mode === "setup"
+      ? dryRun
+        ? "Token Diet Multi-IDE Setup (Dry Run)"
+        : "Token Diet Multi-IDE Setup"
+      : dryRun
+        ? "Token Diet Multi-IDE Uninstall (Dry Run)"
+        : "Token Diet Multi-IDE Uninstall";
+
+  console.log(title);
+  console.log(
+    renderTable(
+      ["IDE", "Status", "Config"],
+      results.map((r) => [r.label, r.status, r.configPath]),
+      new Set(),
+      termWidth,
+      true,
+    ),
+  );
+
+  const backups = results.filter((r) => r.backupPath);
+  if (backups.length > 0) {
+    console.log("");
+    console.log("Backups created:");
+    for (const item of backups) {
+      console.log(`  - ${item.backupPath}`);
+    }
+  }
+
+  if (dryRun) {
+    const diffs = results.filter((r) => r.diff);
+    if (diffs.length > 0) {
+      console.log("");
+      console.log("Planned changes:");
+      for (const item of diffs) {
+        console.log(`\n[${item.label}]`);
+        console.log(item.diff);
+      }
+    }
+  }
+
+  const errors = results.filter((r) => r.status === "error");
+  if (errors.length > 0) {
+    console.error("");
+    for (const errItem of errors) {
+      console.error(`Error (${errItem.label}): ${errItem.error ?? "Unknown error"}`);
+    }
+    process.exitCode = 1;
+  }
+}
+
+function handleSetup(
+  mode: "setup" | "uninstall",
+  opts: { dryRun?: boolean; target?: string; home?: string },
+): void {
+  const targets = parseSetupTargets(opts.target);
+  const dryRun = Boolean(opts.dryRun);
+  const homeDir = opts.home ? path.resolve(opts.home) : undefined;
+
+  const results =
+    mode === "setup"
+      ? installMcp({ targets, dryRun, homeDir })
+      : uninstallMcp({ targets, dryRun, homeDir });
+
+  printSetupResults(mode, results, dryRun);
+}
+
 const program = new Command();
 
 program
@@ -432,6 +543,34 @@ program
   .option("--no-open", "Do not open the browser automatically")
   .action(async (opts: { port?: string; open?: boolean }) => {
     await handleUi(opts);
+  });
+
+program
+  .command("setup")
+  .description("Register token-diet-mcp across detected IDEs and CLIs")
+  .option("--dry-run", "Show detected IDEs and planned changes without modifying files")
+  .option(
+    "--target <targets>",
+    "Target IDE(s): antigravity,claude,cursor,windsurf,codex,all",
+    "all",
+  )
+  .addOption(new Option("--home <dir>", "Override home directory").hideHelp())
+  .action((opts: { dryRun?: boolean; target?: string; home?: string }) => {
+    handleSetup("setup", opts);
+  });
+
+program
+  .command("uninstall")
+  .description("Remove token-diet-mcp from detected IDE and CLI configurations")
+  .option("--dry-run", "Show planned removals without modifying files")
+  .option(
+    "--target <targets>",
+    "Target IDE(s): antigravity,claude,cursor,windsurf,codex,all",
+    "all",
+  )
+  .addOption(new Option("--home <dir>", "Override home directory").hideHelp())
+  .action((opts: { dryRun?: boolean; target?: string; home?: string }) => {
+    handleSetup("uninstall", opts);
   });
 
 program.parseAsync(process.argv).catch((err: unknown) => {
