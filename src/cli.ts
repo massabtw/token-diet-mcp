@@ -14,6 +14,8 @@ import {
   type MetricBucket,
 } from "./core/telemetry.js";
 import { generateAgentRules } from "./templates/agentRules.js";
+import { openBrowser } from "./ui/openBrowser.js";
+import { startUiServer } from "./ui/server.js";
 
 interface McpServerEntry {
   command: string;
@@ -362,6 +364,46 @@ function handleClearCache(): void {
   console.log("Token Diet session cache cleared (~/.token-diet/session-cache.json).");
 }
 
+async function handleUi(options: { port?: string; open?: boolean }): Promise<void> {
+  const rawPort = (options.port ?? "4747").trim();
+  if (!/^\d+$/.test(rawPort)) {
+    throw new Error(`Invalid --port value "${rawPort}". Expected an integer between 0 and 65535.`);
+  }
+  const requestedPort = Number.parseInt(rawPort, 10);
+  if (requestedPort < 0 || requestedPort > 65535) {
+    throw new Error(`Port ${requestedPort} out of range (0-65535).`);
+  }
+
+  const handle = await startUiServer({ port: requestedPort });
+  console.log(`Token Diet UI running at ${handle.url}`);
+  if (requestedPort !== 0 && handle.port !== requestedPort) {
+    console.log(`Note: Port ${requestedPort} was busy; using ${handle.port} instead.`);
+  }
+  console.log("Press Ctrl+C to stop.");
+
+  if (options.open !== false) {
+    openBrowser(handle.url);
+  }
+
+  await new Promise<void>((resolve) => {
+    let shuttingDown = false;
+    const shutdown = () => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      process.removeListener("SIGINT", shutdown);
+      process.removeListener("SIGTERM", shutdown);
+      void handle.close().finally(() => {
+        resolve();
+      });
+    };
+
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  });
+}
+
 const program = new Command();
 
 program
@@ -392,10 +434,17 @@ program
     handleClearCache();
   });
 
-try {
-  program.parse(process.argv);
-} catch (err: unknown) {
+program
+  .command("ui")
+  .description("Start the local telemetry web dashboard (bound strictly to 127.0.0.1)")
+  .option("--port <number>", "Preferred port (falls back to next free port if busy)", "4747")
+  .option("--no-open", "Do not open the browser automatically")
+  .action(async (opts: { port?: string; open?: boolean }) => {
+    await handleUi(opts);
+  });
+
+program.parseAsync(process.argv).catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
   console.error(`Error: ${message}`);
   process.exit(1);
-}
+});
