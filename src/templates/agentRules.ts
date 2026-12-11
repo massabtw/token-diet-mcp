@@ -53,7 +53,7 @@ export function generateAgentRules(target: AgentRulesTarget): string {
 
 ## Protocolo Obrigatório de Economia de Tokens
 
-Este projeto utiliza o servidor MCP **token-diet** (\`.vscode/mcp.json\`). Você DEVE seguir rigorosamente as 6 regras abaixo em TODAS as tarefas para reduzir entre 60% e 90% do consumo de tokens de entrada e evitar poluição da janela de contexto:
+Este projeto utiliza o servidor MCP **token-diet** (\`.vscode/mcp.json\`). Você DEVE seguir rigorosamente as 7 regras abaixo em TODAS as tarefas para reduzir entre 60% e 90% do consumo de tokens de entrada e evitar poluição da janela de contexto:
 
 ### REGRA 1 — Memória Persistente do Projeto e Mapa do Workspace (Início Obrigatório)
 - **REGRA 1:** Sempre inicie qualquer tarefa chamando a tool MCP \`diet_project_memory\` com \`action="read"\` antes de listar pastas ou buscar arquivos.
@@ -82,6 +82,10 @@ Este projeto utiliza o servidor MCP **token-diet** (\`.vscode/mcp.json\`). Você
 ### REGRA 6 — Atualização Contínua do Mapa Arquitetural
 - **REGRA 6:** Ao concluir alterações arquiteturais ou criar arquivos importantes, atualize o mapa chamando \`diet_project_memory\` com \`action="upsert"\`.
 - Registre novos \`keyFiles\`, atualize \`stack\` se houver mudança relevante e adicione \`decision\` concisas para preservar o contexto entre sessões.
+
+### REGRA 7 — Consulta Web Enxuta e Segura
+- **REGRA 7:** Ao consultar documentações online, issues ou páginas técnicas via URL, use \`diet_web_fetch\` em vez de puxar HTML bruto ou respostas não filtradas.
+- Informe \`focusQuery\` sempre que buscar um tópico, API ou seção específica, mantendo \`maxTokens\` enxuto (padrão \`2000\`).
 
 ---
 

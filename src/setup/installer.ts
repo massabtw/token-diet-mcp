@@ -31,6 +31,7 @@ export const READ_ONLY_TOOLS = [
 export const NEVER_AUTO_APPROVE = [
   "diet_smart_exec",
   "diet_batch_exec",
+  "diet_web_fetch",
 ] as const;
 
 const NEVER_AUTO_APPROVE_SET = new Set<string>(NEVER_AUTO_APPROVE);
