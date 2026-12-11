@@ -160,6 +160,58 @@ node <caminho-absoluto>/token-diet-mcp/dist/cli.js clear-cache
 
 ---
 
+## Instalador Universal Multi-IDE (`setup` / `uninstall`)
+
+Registre o servidor `token-diet-mcp` globalmente nas principais IDEs e CLIs detectadas na sua máquina com escrita atômica e backup automático `.bak` antes da primeira modificação:
+
+```bash
+# Inspecionar IDEs detectadas e diff planejado sem alterar arquivos
+token-diet setup --dry-run
+
+# Instalar em todas as IDEs detectadas
+token-diet setup
+
+# Instalar apenas em alvos específicos (separados por vírgula)
+token-diet setup --target cursor,claude
+
+# Remover apenas a entrada token-diet-mcp preservando outros servidores MCP
+token-diet uninstall --dry-run
+token-diet uninstall
+```
+
+### IDEs Suportadas e Política de `autoApprove`
+
+| Target (`--target`) | Arquivo de Configuração | `autoApprove` |
+| :--- | :--- | :--- |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | Sim (apenas 7 tools de leitura) |
+| `claude` | `~/.claude.json` | Não (gerenciado por permissões próprias) |
+| `cursor` | `~/.cursor/mcp.json` | Sim (apenas 7 tools de leitura) |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` | Sim (apenas 7 tools de leitura) |
+| `codex` | `~/.codex/config.toml` *(se já existir)* | Não |
+
+- **Segurança de `autoApprove`:** Somente tools de leitura/análise (`diet_project_memory`, `diet_read_skeleton`, `diet_batch_skeleton`, `diet_read_symbol`, `diet_compress_file`, `diet_token_report`, `diet_workspace_map`) são adicionadas; **`diet_smart_exec` e `diet_batch_exec` nunca entram** no `autoApprove` (e são removidas caso existam).
+- **Idempotência:** Rodar `setup` novamente retorna `already up-to-date` sem duplicar entradas; `uninstall` remove exclusivamente `token-diet-mcp` preservando outros MCPs e chaves do usuário.
+
+---
+
+## Dashboard Web Local (`token-diet ui`)
+
+Inicie um painel editorial dark-mode 100% offline com gráficos em SVG puro, estimativa de economia em USD, filtro por projeto e atualização em tempo real via Server-Sent Events (SSE):
+
+```bash
+# Inicia em http://127.0.0.1:4747 e abre o navegador padrão
+token-diet ui
+
+# Usar porta preferencial (com fallback automático se ocupada) sem abrir o navegador
+token-diet ui --port 4848 --no-open
+```
+
+- **Segurança local:** O servidor faz bind estrito em `127.0.0.1` (nunca `0.0.0.0`), valida o header `Host` contra DNS rebinding e não utiliza CDNs externos.
+- **Endpoints:** `GET /` (dashboard HTML), `GET /api/stats?project=...&model=...`, `GET /api/stream` (SSE observando `~/.token-diet/telemetry.json`) e `GET /api/health`.
+- **Tarifas customizadas:** Crie `~/.token-diet/pricing.json` (`{ "<id>": { "label": "Meu Modelo", "usdPerMTok": 2.5 } }`) para adicionar ou sobrescrever tarifas por 1M de tokens de entrada.
+
+---
+
 ## Executando a Suíte de Testes End-to-End
 
 ```bash
@@ -167,4 +219,4 @@ npm run build
 npm test
 ```
 
-O script `test-runner.ts` executa **17 baterias end-to-end** em uma pasta temporária isolada, cobrindo AST (`web-tree-sitter` WASM), cache semântico SHA-256, `diet_workspace_map` (filtros, `maxTokens` e cache por `mtime`), `diet_batch_exec` paralelo, proteção anti-zumbi, compressão semântica, memória persistente e telemetria.
+O script `test-runner.ts` executa **19 baterias end-to-end** em uma pasta temporária isolada, cobrindo AST (`web-tree-sitter` WASM), cache semântico SHA-256, `diet_workspace_map` (filtros, `maxTokens` e cache por `mtime`), `diet_batch_exec` paralelo, proteção anti-zumbi, compressão semântica, memória persistente, telemetria, endpoints do servidor UI (`/api/health`, `/api/stats`, `/api/stream`, fallback de porta) e `setup`/`uninstall` multi-IDE.
