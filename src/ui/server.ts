@@ -3,6 +3,7 @@ import * as http from "node:http";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getTokenDietHome } from "../core/fileStore.js";
+import { DASHBOARD_HTML } from "./dashboardHtml.js";
 import { buildStatsPayload } from "./stats.js";
 
 const LOCAL_HOST = "127.0.0.1";
@@ -10,15 +11,6 @@ const DEFAULT_PORT = 4747;
 const DEFAULT_MAX_PORT_ATTEMPTS = 20;
 const SSE_DEBOUNCE_MS = 250;
 const SSE_HEARTBEAT_MS = 25_000;
-
-const PLACEHOLDER_HTML = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Token Diet Telemetry</title></head>
-<body style="background:#09090b;color:#fafafa;font-family:system-ui,sans-serif;padding:2rem">
-<h1>Token Diet Telemetry</h1>
-<p>Server online. Dashboard UI loading...</p>
-</body>
-</html>`;
 
 export interface UiServerOptions {
   port?: number;
@@ -215,7 +207,7 @@ export async function startUiServer(
     const pathname = parsedUrl.pathname;
 
     if (pathname === "/") {
-      sendHtml(res, PLACEHOLDER_HTML, headOnly);
+      sendHtml(res, DASHBOARD_HTML, headOnly);
       return;
     }
 
