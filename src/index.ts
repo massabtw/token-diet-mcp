@@ -44,6 +44,12 @@ import {
   MAX_MAP_TOKENS,
   MIN_MAP_TOKENS,
 } from "./core/workspaceMap.js";
+import {
+  DEFAULT_WEB_MAX_TOKENS,
+  MAX_WEB_MAX_TOKENS,
+  MIN_WEB_MAX_TOKENS,
+} from "./web/htmlCleaner.js";
+import { dietWebFetch } from "./web/webFetch.js";
 
 const CONFIG_BASELINE_FILES = [
   "package.json",
@@ -164,6 +170,24 @@ const CompressFileArgsSchema = z
 const TokenReportArgsSchema = z
   .object({
     projectRoot: z.string().optional(),
+  })
+  .strict();
+
+const WebFetchArgsSchema = z
+  .object({
+    url: nonEmptyString("url").max(2048, "url must be at most 2048 characters"),
+    focusQuery: z
+      .string()
+      .trim()
+      .max(300, "focusQuery must be at most 300 characters")
+      .optional(),
+    maxTokens: z
+      .number()
+      .int()
+      .min(MIN_WEB_MAX_TOKENS)
+      .max(MAX_WEB_MAX_TOKENS)
+      .optional(),
+    forceRefresh: z.boolean().optional(),
   })
   .strict();
 
@@ -412,6 +436,34 @@ const TOOLS: Tool[] = [
         },
       },
       required: [],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "diet_web_fetch",
+    description:
+      `Fetch a public HTTP/HTTPS page with SSRF guardrails, strip HTML boilerplate into compact Markdown, optionally filter by focusQuery, enforce maxTokens (default ${DEFAULT_WEB_MAX_TOKENS}), and cache for 30 minutes.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description: "Public HTTP or HTTPS URL to fetch (max 2048 chars).",
+        },
+        focusQuery: {
+          type: "string",
+          description: "Optional keywords or topic to filter relevant sections before budgeting.",
+        },
+        maxTokens: {
+          type: "number",
+          description: `Output token budget (${MIN_WEB_MAX_TOKENS}-${MAX_WEB_MAX_TOKENS}, default ${DEFAULT_WEB_MAX_TOKENS}).`,
+        },
+        forceRefresh: {
+          type: "boolean",
+          description: "Bypass the 30-minute TTL cache and fetch fresh content.",
+        },
+      },
+      required: ["url"],
       additionalProperties: false,
     },
   },
@@ -714,6 +766,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
             })
           : undefined;
         return textResult(formatReportText(resolvedRoot));
+      }
+
+      case "diet_web_fetch": {
+        const args = WebFetchArgsSchema.parse(safeArgs);
+        const outcome = await dietWebFetch({
+          url: args.url,
+          focusQuery: args.focusQuery,
+          maxTokens: args.maxTokens,
+          forceRefresh: args.forceRefresh,
+        });
+        return textResult(outcome.output);
       }
 
       default:
