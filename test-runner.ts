@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -25,7 +26,15 @@ import {
 } from "./src/core/telemetry.js";
 import { MAX_SMART_EXEC_RAW_TOKENS, smartExec } from "./src/core/terminalFilter.js";
 import { buildWorkspaceMap, compileGitignore } from "./src/core/workspaceMap.js";
+import {
+  installMcp,
+  NEVER_AUTO_APPROVE,
+  READ_ONLY_TOOLS,
+  SERVER_NAME,
+  uninstallMcp,
+} from "./src/setup/installer.js";
 import { generateAgentRules } from "./src/templates/agentRules.js";
+import { startUiServer } from "./src/ui/server.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1497,7 +1506,7 @@ class CargoRule:
     }
 
     // 15. diet_workspace_map: noise/gitignore/secret filters, maxTokens, mtime cache & telemetry
-    console.log("[15/17] Testing diet_workspace_map filters, maxTokens, mtime cache & telemetry...");
+    console.log("[15/19] Testing diet_workspace_map filters, maxTokens, mtime cache & telemetry...");
     const home15 = path.join(tempDir, ".home-wsmap");
     process.env.TOKEN_DIET_HOME = home15;
 
@@ -1580,7 +1589,7 @@ class CargoRule:
     );
 
     // 16. diet_batch_exec: parallel execution, guardrail blocking & 4000 raw cap
-    console.log("[16/17] Testing diet_batch_exec parallel runner, injection guardrails & cap...");
+    console.log("[16/19] Testing diet_batch_exec parallel runner, injection guardrails & cap...");
     const home16 = path.join(tempDir, ".home-batchexec");
     process.env.TOKEN_DIET_HOME = home16;
 
@@ -1621,7 +1630,7 @@ class CargoRule:
     assert.ok(batchExecReport.global.byTool.diet_batch_exec, "Telemetry must record diet_batch_exec bucket");
 
     // 17. Anti-zombie cleanup (orphan child holding stdout) + timeout + updated agentRules
-    console.log("[17/17] Testing smartExec anti-zombie process tree cleanup, timeout & agentRules...");
+    console.log("[17/19] Testing smartExec anti-zombie process tree cleanup, timeout & agentRules...");
     const zombiePidFile = path.join(tempDir, "zombie.pid");
     const zombieParentScript = path.join(tempDir, "zombie-parent.mjs");
     fs.writeFileSync(
@@ -1685,7 +1694,292 @@ class CargoRule:
       assert.ok(rules.includes("diet_batch_exec"), `${target} rules must mention diet_batch_exec`);
     }
 
-    console.log(`[PASS] All 17 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
+    // 18. Local telemetry UI HTTP + SSE server endpoints, security & port fallback
+    console.log("[18/19] Testing local UI server (/api/health, /api/stats, /api/stream, HTML & port fallback)...");
+    const home18 = path.join(tempDir, ".home-ui-server");
+    process.env.TOKEN_DIET_HOME = home18;
+    const uiProjA = path.join(tempDir, "ui-project-alpha");
+    const uiProjB = path.join(tempDir, "ui-project-beta");
+    fs.mkdirSync(path.join(uiProjA, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(uiProjB, ".git"), { recursive: true });
+    recordMetric(uiProjA, "diet_read_skeleton", 2000, 300, false);
+    recordMetric(uiProjA, "diet_read_symbol", 1000, 150, true);
+    recordMetric(uiProjB, "diet_workspace_map", 4000, 400, false);
+
+    const uiServer = await startUiServer({ port: 0 });
+    try {
+      assert.ok(uiServer.url.startsWith("http://127.0.0.1:"), `UI server must bind strictly to 127.0.0.1, got ${uiServer.url}`);
+
+      const healthRes = await fetch(`${uiServer.url}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const healthBody = (await healthRes.json()) as { status: string; version: string };
+      assert.equal(healthBody.status, "ok");
+      assert.ok(typeof healthBody.version === "string" && healthBody.version.length > 0);
+
+      const htmlRes = await fetch(`${uiServer.url}/`);
+      assert.equal(htmlRes.status, 200);
+      assert.ok((htmlRes.headers.get("content-type") ?? "").includes("text/html"));
+      const htmlText = await htmlRes.text();
+      assert.ok(htmlText.includes("Copy Markdown Report"), "Dashboard HTML must include Copy Markdown Report button");
+      assert.ok(htmlText.includes("token·diet"), "Dashboard HTML must include wordmark");
+
+      const globalStatsRes = await fetch(`${uiServer.url}/api/stats`);
+      assert.equal(globalStatsRes.status, 200);
+      const globalStats = (await globalStatsRes.json()) as {
+        scope: { project: string | null; matched: boolean };
+        totals: { calls: number; cacheHits: number; rawTokens: number; sentTokens: number; savedTokens: number };
+        byTool: Array<{ name: string; savedTokens: number }>;
+        byProject: Array<{ projectRoot: string; savedTokens: number }>;
+        estimatedCostSavedUsd: number;
+      };
+      assert.equal(globalStats.scope.project, null);
+      assert.equal(globalStats.totals.calls, 3);
+      assert.equal(globalStats.totals.cacheHits, 1);
+      assert.equal(globalStats.totals.rawTokens, 7000);
+      assert.equal(globalStats.totals.sentTokens, 850);
+      assert.equal(globalStats.totals.savedTokens, 6150);
+      assert.equal(globalStats.byProject.length, 2);
+      assert.equal(globalStats.byTool[0]?.name, "diet_workspace_map");
+      assert.ok(globalStats.estimatedCostSavedUsd > 0);
+
+      const projARes = await fetch(
+        `${uiServer.url}/api/stats?project=${encodeURIComponent(normalizeProjectPath(uiProjA))}&model=claude-opus`,
+      );
+      assert.equal(projARes.status, 200);
+      const projAStats = (await projARes.json()) as {
+        scope: { project: string | null; matched: boolean };
+        totals: { calls: number; savedTokens: number };
+        pricing: { selected: { id: string } };
+      };
+      assert.equal(projAStats.scope.matched, true);
+      assert.equal(projAStats.totals.calls, 2);
+      assert.equal(projAStats.totals.savedTokens, 2550);
+      assert.equal(projAStats.pricing.selected.id, "claude-opus");
+
+      const unknownProjRes = await fetch(`${uiServer.url}/api/stats?project=/nonexistent/project`);
+      assert.equal(unknownProjRes.status, 200);
+      const unknownProjStats = (await unknownProjRes.json()) as {
+        scope: { matched: boolean };
+        totals: { calls: number };
+        byTool: unknown[];
+      };
+      assert.equal(unknownProjStats.scope.matched, false);
+      assert.equal(unknownProjStats.totals.calls, 0);
+      assert.equal(unknownProjStats.byTool.length, 0);
+
+      // SSE initial push
+      const sseController = new AbortController();
+      const sseRes = await fetch(`${uiServer.url}/api/stream`, { signal: sseController.signal });
+      assert.equal(sseRes.status, 200);
+      assert.ok((sseRes.headers.get("content-type") ?? "").includes("text/event-stream"));
+      const sseReader = sseRes.body?.getReader();
+      assert.ok(sseReader, "SSE response must provide readable body");
+      const firstChunk = await sseReader.read();
+      const sseText = new TextDecoder().decode(firstChunk.value);
+      sseController.abort();
+      assert.ok(sseText.includes("event: stats"), `Expected initial SSE stats event, got: ${sseText}`);
+
+      // Reject non-GET and foreign Host header (DNS rebinding guard)
+      const postRes = await fetch(`${uiServer.url}/api/stats`, { method: "POST" });
+      assert.equal(postRes.status, 405);
+
+      const hostRejectStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port: uiServer.port,
+            path: "/api/health",
+            method: "GET",
+            headers: { Host: `evil.example:${uiServer.port}` },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(hostRejectStatus, 403);
+    } finally {
+      await uiServer.close();
+    }
+
+    // Port fallback when requested port is busy
+    const blockerServer = http.createServer((_req, res) => res.end("busy"));
+    const busyPort = await new Promise<number>((resolve, reject) => {
+      blockerServer.once("error", reject);
+      blockerServer.listen(0, "127.0.0.1", () => {
+        const addr = blockerServer.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("Invalid blocker address"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+    const fallbackUi = await startUiServer({ port: busyPort });
+    try {
+      assert.ok(
+        fallbackUi.port > busyPort,
+        `Expected fallback port > ${busyPort}, got ${fallbackUi.port}`,
+      );
+    } finally {
+      await fallbackUi.close();
+      await new Promise<void>((resolve) => blockerServer.close(() => resolve()));
+    }
+
+    // 19. Multi-IDE setup & uninstall in isolated temp home (atomic backup, autoApprove policy, idempotency)
+    console.log("[19/19] Testing multi-IDE setup/uninstall in isolated os.tmpdir() home...");
+    const fakeHome = path.join(tempDir, "fake-ide-home");
+    const fakeDistIndex = path.join(tempDir, "fake-dist", "index.js");
+
+    // Seed Antigravity with existing sibling MCP, custom top-level key, and unsafe autoApprove to strip
+    const agConfigPath = path.join(fakeHome, ".gemini", "config", "mcp_config.json");
+    fs.mkdirSync(path.dirname(agConfigPath), { recursive: true });
+    fs.writeFileSync(
+      agConfigPath,
+      JSON.stringify(
+        {
+          theme: "midnight",
+          mcpServers: {
+            "other-mcp": { command: "npx", args: ["-y", "other-mcp"] },
+            [SERVER_NAME]: {
+              command: "node",
+              args: ["/old/path/index.js"],
+              env: { CUSTOM_FLAG: "1" },
+              autoApprove: ["diet_project_memory", "diet_smart_exec", "diet_batch_exec"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // Seed Cursor as empty object and Codex with TOML config
+    const cursorConfigPath = path.join(fakeHome, ".cursor", "mcp.json");
+    fs.mkdirSync(path.dirname(cursorConfigPath), { recursive: true });
+    fs.writeFileSync(cursorConfigPath, "{}\n", "utf8");
+
+    const codexConfigPath = path.join(fakeHome, ".codex", "config.toml");
+    fs.mkdirSync(path.dirname(codexConfigPath), { recursive: true });
+    fs.writeFileSync(
+      codexConfigPath,
+      'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "npx"\nargs = ["-y", "other-mcp"]\n',
+      "utf8",
+    );
+
+    // Dry-run must make zero changes and create no .bak
+    const agBeforeDry = fs.readFileSync(agConfigPath, "utf8");
+    const dryResults = installMcp({ homeDir: fakeHome, dryRun: true, distIndexPath: fakeDistIndex });
+    assert.equal(dryResults.find((r) => r.target === "antigravity")?.status, "would configure");
+    assert.equal(dryResults.find((r) => r.target === "cursor")?.status, "would configure");
+    assert.equal(dryResults.find((r) => r.target === "codex")?.status, "would configure");
+    assert.equal(dryResults.find((r) => r.target === "claude")?.status, "not detected");
+    assert.equal(dryResults.find((r) => r.target === "windsurf")?.status, "not detected");
+    assert.equal(fs.readFileSync(agConfigPath, "utf8"), agBeforeDry);
+    assert.equal(fs.existsSync(`${agConfigPath}.bak`), false);
+
+    // CLI dry-run via --home
+    const cliDryStdout = fs.existsSync(distCliPath)
+      ? execFileSync(process.execPath, [distCliPath, "setup", "--dry-run", "--home", fakeHome], {
+          cwd: __dirname,
+          encoding: "utf8",
+        })
+      : execFileSync(
+          process.execPath,
+          [tsxCliPath, path.join(__dirname, "src", "cli.ts"), "setup", "--dry-run", "--home", fakeHome],
+          { cwd: __dirname, encoding: "utf8" },
+        );
+    assert.ok(cliDryStdout.includes("would configure"), "CLI --dry-run must report would configure");
+
+    // Actual install
+    const installResults = installMcp({ homeDir: fakeHome, distIndexPath: fakeDistIndex });
+    assert.equal(installResults.find((r) => r.target === "antigravity")?.status, "configured");
+    assert.equal(installResults.find((r) => r.target === "cursor")?.status, "configured");
+    assert.equal(installResults.find((r) => r.target === "codex")?.status, "configured");
+    assert.equal(installResults.find((r) => r.target === "claude")?.status, "not detected");
+    assert.equal(installResults.find((r) => r.target === "windsurf")?.status, "not detected");
+
+    assert.ok(fs.existsSync(`${agConfigPath}.bak`), "Antigravity .bak must be created on first modify");
+    assert.ok(fs.existsSync(`${cursorConfigPath}.bak`), "Cursor .bak must be created on first modify");
+    assert.ok(fs.existsSync(`${codexConfigPath}.bak`), "Codex .bak must be created on first modify");
+    assert.equal(fs.existsSync(path.join(fakeHome, ".claude.json")), false, "Undetected Claude must not be created");
+    assert.equal(
+      fs.existsSync(path.join(fakeHome, ".codeium", "windsurf", "mcp_config.json")),
+      false,
+      "Undetected Windsurf must not be created",
+    );
+
+    const agParsed = JSON.parse(fs.readFileSync(agConfigPath, "utf8")) as {
+      theme: string;
+      mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string>; autoApprove?: string[] }>;
+    };
+    assert.equal(agParsed.theme, "midnight");
+    assert.deepEqual(agParsed.mcpServers["other-mcp"], { command: "npx", args: ["-y", "other-mcp"] });
+    const agEntry = agParsed.mcpServers[SERVER_NAME];
+    assert.equal(agEntry.command, "node");
+    assert.deepEqual(agEntry.args, [fakeDistIndex]);
+    assert.deepEqual(agEntry.env, { CUSTOM_FLAG: "1" });
+    for (const roTool of READ_ONLY_TOOLS) {
+      assert.ok(agEntry.autoApprove?.includes(roTool), `autoApprove must include ${roTool}`);
+    }
+    for (const dangerous of NEVER_AUTO_APPROVE) {
+      assert.equal(
+        agEntry.autoApprove?.includes(dangerous),
+        false,
+        `autoApprove must NEVER include ${dangerous}`,
+      );
+    }
+
+    const cursorParsed = JSON.parse(fs.readFileSync(cursorConfigPath, "utf8")) as {
+      mcpServers: Record<string, { autoApprove?: string[] }>;
+    };
+    assert.deepEqual(cursorParsed.mcpServers[SERVER_NAME].autoApprove, [...READ_ONLY_TOOLS]);
+
+    const codexText = fs.readFileSync(codexConfigPath, "utf8");
+    assert.ok(codexText.includes('model = "gpt-5"'));
+    assert.ok(codexText.includes("[mcp_servers.other]"));
+    assert.ok(codexText.includes(`[mcp_servers.${SERVER_NAME}]`));
+
+    // Second install must be completely idempotent
+    const agAfterFirst = fs.readFileSync(agConfigPath, "utf8");
+    const codexAfterFirst = fs.readFileSync(codexConfigPath, "utf8");
+    const secondInstall = installMcp({ homeDir: fakeHome, distIndexPath: fakeDistIndex });
+    assert.equal(secondInstall.find((r) => r.target === "antigravity")?.status, "already up-to-date");
+    assert.equal(secondInstall.find((r) => r.target === "cursor")?.status, "already up-to-date");
+    assert.equal(secondInstall.find((r) => r.target === "codex")?.status, "already up-to-date");
+    assert.equal(fs.readFileSync(agConfigPath, "utf8"), agAfterFirst);
+    assert.equal(fs.readFileSync(codexConfigPath, "utf8"), codexAfterFirst);
+
+    // Uninstall removes only token-diet-mcp and preserves sibling servers/keys
+    const uninstallResults = uninstallMcp({ homeDir: fakeHome });
+    assert.equal(uninstallResults.find((r) => r.target === "antigravity")?.status, "removed");
+    assert.equal(uninstallResults.find((r) => r.target === "cursor")?.status, "removed");
+    assert.equal(uninstallResults.find((r) => r.target === "codex")?.status, "removed");
+
+    const agAfterUninstall = JSON.parse(fs.readFileSync(agConfigPath, "utf8")) as {
+      theme: string;
+      mcpServers: Record<string, unknown>;
+    };
+    assert.equal(agAfterUninstall.theme, "midnight");
+    assert.ok(Object.hasOwn(agAfterUninstall.mcpServers, "other-mcp"));
+    assert.equal(Object.hasOwn(agAfterUninstall.mcpServers, SERVER_NAME), false);
+
+    const codexAfterUninstall = fs.readFileSync(codexConfigPath, "utf8");
+    assert.ok(codexAfterUninstall.includes('model = "gpt-5"'));
+    assert.ok(codexAfterUninstall.includes("[mcp_servers.other]"));
+    assert.equal(codexAfterUninstall.includes(`[mcp_servers.${SERVER_NAME}]`), false);
+
+    // Second uninstall is idempotent
+    const secondUninstall = uninstallMcp({ homeDir: fakeHome });
+    assert.equal(secondUninstall.find((r) => r.target === "antigravity")?.status, "not configured");
+    assert.equal(secondUninstall.find((r) => r.target === "cursor")?.status, "not configured");
+    assert.equal(secondUninstall.find((r) => r.target === "codex")?.status, "not configured");
+
+    console.log(`[PASS] All 19 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
   } finally {
     if (prevTokenDietHome === undefined) {
       delete process.env.TOKEN_DIET_HOME;
