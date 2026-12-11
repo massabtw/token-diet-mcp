@@ -35,6 +35,8 @@ import {
 } from "./src/setup/installer.js";
 import { generateAgentRules } from "./src/templates/agentRules.js";
 import { startUiServer } from "./src/ui/server.js";
+import { isBlockedAddress, safeFetch, SsrfBlockedError } from "./src/web/safeFetch.js";
+import { dietWebFetch, MAX_WEB_FETCH_RAW_TOKENS } from "./src/web/webFetch.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1506,7 +1508,7 @@ class CargoRule:
     }
 
     // 15. diet_workspace_map: noise/gitignore/secret filters, maxTokens, mtime cache & telemetry
-    console.log("[15/19] Testing diet_workspace_map filters, maxTokens, mtime cache & telemetry...");
+    console.log("[15/21] Testing diet_workspace_map filters, maxTokens, mtime cache & telemetry...");
     const home15 = path.join(tempDir, ".home-wsmap");
     process.env.TOKEN_DIET_HOME = home15;
 
@@ -1589,7 +1591,7 @@ class CargoRule:
     );
 
     // 16. diet_batch_exec: parallel execution, guardrail blocking & 4000 raw cap
-    console.log("[16/19] Testing diet_batch_exec parallel runner, injection guardrails & cap...");
+    console.log("[16/21] Testing diet_batch_exec parallel runner, injection guardrails & cap...");
     const home16 = path.join(tempDir, ".home-batchexec");
     process.env.TOKEN_DIET_HOME = home16;
 
@@ -1630,7 +1632,7 @@ class CargoRule:
     assert.ok(batchExecReport.global.byTool.diet_batch_exec, "Telemetry must record diet_batch_exec bucket");
 
     // 17. Anti-zombie cleanup (orphan child holding stdout) + timeout + updated agentRules
-    console.log("[17/19] Testing smartExec anti-zombie process tree cleanup, timeout & agentRules...");
+    console.log("[17/21] Testing smartExec anti-zombie process tree cleanup, timeout & agentRules...");
     const zombiePidFile = path.join(tempDir, "zombie.pid");
     const zombieParentScript = path.join(tempDir, "zombie-parent.mjs");
     fs.writeFileSync(
@@ -1692,10 +1694,11 @@ class CargoRule:
       const rules = generateAgentRules(target);
       assert.ok(rules.includes("diet_workspace_map"), `${target} rules must mention diet_workspace_map`);
       assert.ok(rules.includes("diet_batch_exec"), `${target} rules must mention diet_batch_exec`);
+      assert.ok(rules.includes("diet_web_fetch"), `${target} rules must mention diet_web_fetch`);
     }
 
     // 18. Local telemetry UI HTTP + SSE server endpoints, security & port fallback
-    console.log("[18/19] Testing local UI server (/api/health, /api/stats, /api/stream, HTML & port fallback)...");
+    console.log("[18/21] Testing local UI server (/api/health, /api/stats, /api/stream, HTML & port fallback)...");
     const home18 = path.join(tempDir, ".home-ui-server");
     process.env.TOKEN_DIET_HOME = home18;
     const uiProjA = path.join(tempDir, "ui-project-alpha");
@@ -1830,7 +1833,7 @@ class CargoRule:
     }
 
     // 19. Multi-IDE setup & uninstall in isolated temp home (atomic backup, autoApprove policy, idempotency)
-    console.log("[19/19] Testing multi-IDE setup/uninstall in isolated os.tmpdir() home...");
+    console.log("[19/21] Testing multi-IDE setup/uninstall in isolated os.tmpdir() home...");
     const fakeHome = path.join(tempDir, "fake-ide-home");
     const fakeDistIndex = path.join(tempDir, "fake-dist", "index.js");
 
@@ -1978,8 +1981,220 @@ class CargoRule:
     assert.equal(secondUninstall.find((r) => r.target === "antigravity")?.status, "not configured");
     assert.equal(secondUninstall.find((r) => r.target === "cursor")?.status, "not configured");
     assert.equal(secondUninstall.find((r) => r.target === "codex")?.status, "not configured");
+    assert.ok(
+      (NEVER_AUTO_APPROVE as readonly string[]).includes("diet_web_fetch"),
+      "diet_web_fetch must stay in NEVER_AUTO_APPROVE",
+    );
 
-    console.log(`[PASS] All 19 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
+    // 20. diet_web_fetch SSRF protection (without test hook)
+    console.log("[20/21] Testing diet_web_fetch SSRF guardrails (loopback, metadata, private IPs & file://)...");
+    let ssrfHits = 0;
+    const ssrfCanaryServer = http.createServer((_req, res) => {
+      ssrfHits += 1;
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("SHOULD_NOT_REACH");
+    });
+    const ssrfPort = await new Promise<number>((resolve, reject) => {
+      ssrfCanaryServer.once("error", reject);
+      ssrfCanaryServer.listen(0, "127.0.0.1", () => {
+        const addr = ssrfCanaryServer.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("Unexpected canary server address"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const blockedTargets = [
+        `http://127.0.0.1:${ssrfPort}/secret`,
+        `http://localhost:${ssrfPort}/secret`,
+        `http://[::1]:${ssrfPort}/secret`,
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+      ];
+      for (const blockedUrl of blockedTargets) {
+        await assert.rejects(
+          () => dietWebFetch({ url: blockedUrl }),
+          (err: unknown) => err instanceof SsrfBlockedError,
+          `Expected SsrfBlockedError for ${blockedUrl}`,
+        );
+      }
+      assert.equal(ssrfHits, 0, "SSRF canary server must receive 0 requests");
+
+      assert.equal(isBlockedAddress("127.0.0.1"), true);
+      assert.equal(isBlockedAddress("10.20.30.40"), true);
+      assert.equal(isBlockedAddress("172.16.5.1"), true);
+      assert.equal(isBlockedAddress("192.168.1.1"), true);
+      assert.equal(isBlockedAddress("169.254.169.254"), true);
+      assert.equal(isBlockedAddress("0.0.0.0"), true);
+      assert.equal(isBlockedAddress("::1"), true);
+      assert.equal(isBlockedAddress("fc00::1"), true);
+      assert.equal(isBlockedAddress("fe80::1"), true);
+      assert.equal(isBlockedAddress("::ffff:127.0.0.1"), true);
+      assert.equal(isBlockedAddress("93.184.216.34"), false);
+      assert.equal(isBlockedAddress("2606:2800:220:1:248:1893:25c8:1946"), false);
+    } finally {
+      await new Promise<void>((resolve) => ssrfCanaryServer.close(() => resolve()));
+    }
+
+    // 21. diet_web_fetch HTML extraction, focusQuery, maxTokens truncation, TTL cache & limits
+    console.log("[21/21] Testing diet_web_fetch HTML cleaning, focusQuery, maxTokens, cache & size/MIME limits...");
+    const home21 = path.join(tempDir, ".home-webfetch");
+    process.env.TOKEN_DIET_HOME = home21;
+
+    let webHits = 0;
+    const pollutedHtml = `<!doctype html>
+<html>
+<head><title>Vector Search Guide</title><style>.x{color:red}</style></head>
+<body>
+  <header><nav><a href="/home">NAV_HOME_NOISE</a> <a href="/pricing">NAV_PRICING_NOISE</a></nav></header>
+  <div class="cookie-banner">COOKIE_CONSENT_NOISE Accept all cookies</div>
+  <aside class="sidebar">SIDEBAR_NOISE</aside>
+  <script>window.__SECRET_NOISE = "SCRIPT_NOISE";</script>
+  <article>
+    <h1>Vector Search Guide</h1>
+    <h2>Overview</h2>
+    <p>Semantic vector retrieval powers fast similarity matching across millions of embeddings.</p>
+    <h2>Indexing Configuration</h2>
+    <p>Configure HNSW efConstruction and cosine distance metrics for optimal recall and latency.</p>
+    <pre><code class="language-typescript">const index = createVectorIndex({
+  dimensions: 1536,
+  metric: "cosine",
+});</code></pre>
+    <h2>Billing Limits</h2>
+    <p>Standard tier quotas reset every billing cycle on the first day of the month.</p>
+    <h2>Deployment Checklist</h2>
+    <p>Enable health probes, horizontal autoscaling, and warm standby replicas before production rollout. ${"Extra detailed paragraph content for token budget testing. ".repeat(35)}</p>
+  </article>
+  <footer>FOOTER_COPYRIGHT_NOISE</footer>
+</body>
+</html>`;
+
+    const webTestServer = http.createServer((req, res) => {
+      webHits += 1;
+      const reqUrl = req.url ?? "/";
+      if (reqUrl === "/guide") {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(pollutedHtml);
+        return;
+      }
+      if (reqUrl === "/redir") {
+        res.writeHead(302, { Location: "/guide" });
+        res.end();
+        return;
+      }
+      if (reqUrl === "/huge") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("A".repeat(3 * 1024 * 1024));
+        return;
+      }
+      if (reqUrl === "/image") {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        return;
+      }
+      if (reqUrl === "/slow") {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200, { "Content-Type": "text/plain" });
+            res.end("too late");
+          }
+        }, 1500);
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not Found");
+    });
+
+    const webPort = await new Promise<number>((resolve, reject) => {
+      webTestServer.once("error", reject);
+      webTestServer.listen(0, "127.0.0.1", () => {
+        const addr = webTestServer.address();
+        if (!addr || typeof addr === "string") {
+          reject(new Error("Unexpected web test server address"));
+          return;
+        }
+        resolve(addr.port);
+      });
+    });
+
+    try {
+      const base = `http://127.0.0.1:${webPort}`;
+
+      // 21a. Full clean extraction
+      const fullRes = await dietWebFetch(
+        { url: `${base}/guide` },
+        { allowPrivateForTests: true },
+      );
+      assert.equal(fullRes.cached, false);
+      assert.equal(webHits, 1);
+      assert.ok(!fullRes.output.includes("NAV_HOME_NOISE"), "Must strip <nav>/<header>");
+      assert.ok(!fullRes.output.includes("FOOTER_COPYRIGHT_NOISE"), "Must strip <footer>");
+      assert.ok(!fullRes.output.includes("SCRIPT_NOISE"), "Must strip <script>");
+      assert.ok(!fullRes.output.includes("COOKIE_CONSENT_NOISE"), "Must strip cookie banner");
+      assert.ok(!fullRes.output.includes("SIDEBAR_NOISE"), "Must strip sidebar");
+      assert.ok(fullRes.output.includes("```typescript"), "Must preserve fenced code language");
+      assert.ok(fullRes.output.includes("createVectorIndex"), "Must preserve code block body");
+      assert.ok(fullRes.rawTokens <= MAX_WEB_FETCH_RAW_TOKENS);
+
+      // 21b. Second identical call hits TTL cache with zero HTTP requests
+      const cachedRes = await dietWebFetch(
+        { url: `${base}/guide` },
+        { allowPrivateForTests: true },
+      );
+      assert.equal(cachedRes.cached, true);
+      assert.equal(webHits, 1, "Cache hit must not hit origin server");
+      assert.ok(cachedRes.output.includes("[CACHE HIT"), "Cached output must include cache hit banner");
+
+      // 21c. focusQuery isolates relevant section (and misses cache key)
+      const focusedRes = await dietWebFetch(
+        { url: `${base}/guide`, focusQuery: "HNSW cosine" },
+        { allowPrivateForTests: true },
+      );
+      assert.equal(focusedRes.cached, false);
+      assert.equal(webHits, 2);
+      assert.ok(focusedRes.output.includes("Indexing Configuration"));
+      assert.ok(!focusedRes.output.includes("Standard tier quotas reset"), "Unrelated sections must be filtered out");
+
+      // 21d. maxTokens truncation appends [Omitted sections: ...]
+      const tightRes = await dietWebFetch(
+        { url: `${base}/guide`, maxTokens: 200 },
+        { allowPrivateForTests: true },
+      );
+      assert.equal(tightRes.truncated, true);
+      assert.ok(tightRes.output.includes("[Omitted sections:"), "Truncated output must list omitted sections");
+      assert.ok(tightRes.omittedSections.length > 0);
+
+      // 21e. Redirect works
+      const redirRes = await safeFetch(`${base}/redir`, { allowPrivateForTests: true });
+      assert.equal(redirRes.redirects, 1);
+      assert.equal(redirRes.finalUrl, `${base}/guide`);
+
+      // 21f. Reject >2 MiB body, binary MIME, and timeout
+      await assert.rejects(
+        () => safeFetch(`${base}/huge`, { allowPrivateForTests: true }),
+        /maximum allowed size/i,
+      );
+      await assert.rejects(
+        () => safeFetch(`${base}/image`, { allowPrivateForTests: true }),
+        /Unsupported binary or disallowed Content-Type/i,
+      );
+      await assert.rejects(
+        () => safeFetch(`${base}/slow`, { allowPrivateForTests: true, timeoutMs: 250 }),
+        /timed out/i,
+      );
+
+      // Telemetry bucket check
+      const webReport = getReport();
+      assert.ok(webReport.global.byTool.diet_web_fetch, "Telemetry must record diet_web_fetch");
+      assert.ok(webReport.global.byTool.diet_web_fetch.cacheHits >= 1);
+    } finally {
+      await new Promise<void>((resolve) => webTestServer.close(() => resolve()));
+    }
+
+    console.log(`[PASS] All 21 end-to-end assertions passed! Combined savings: ${projectSavingsPct.toFixed(1)}%`);
   } finally {
     if (prevTokenDietHome === undefined) {
       delete process.env.TOKEN_DIET_HOME;
