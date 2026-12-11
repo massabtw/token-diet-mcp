@@ -2,7 +2,6 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { readMemory } from "./core/memoryManager.js";
 import { resolveProjectRoot } from "./core/projectRoot.js";
@@ -13,6 +12,7 @@ import {
   getReport,
   type MetricBucket,
 } from "./core/telemetry.js";
+import { resolveDistIndexPath } from "./setup/installer.js";
 import { generateAgentRules } from "./templates/agentRules.js";
 import { openBrowser } from "./ui/openBrowser.js";
 import { startUiServer } from "./ui/server.js";
@@ -24,15 +24,6 @@ interface McpServerEntry {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function resolveDistIndexPath(): string {
-  const selfPath = fileURLToPath(import.meta.url);
-  const selfDir = path.dirname(selfPath);
-  if (selfPath.endsWith(".ts")) {
-    return path.resolve(selfDir, "..", "dist", "index.js");
-  }
-  return path.resolve(selfDir, "index.js");
 }
 
 function upsertMcpJson(targetDir: string, distIndexPath: string): string {
